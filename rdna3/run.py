@@ -45,7 +45,10 @@ def config(setup, data, gpus=None, vision=True):
     build = ROOT / "engine" / "BUILD.json"
     if not build.is_file() or json.loads(build.read_text()).get("backend") != "hip":
         sys.exit("no HIP engine: run ./setup.sh --build first (rdna3/README.md, step 3)")
-    cfg["lib_dirs"] = json.loads(build.read_text()).get("lib_dirs", [])
+    meta = json.loads(build.read_text())
+    cfg["lib_dirs"] = [str(ROOT / "engine" / d) if not Path(d).is_absolute() else str(Path(d))
+                       for d in meta.get("lib_dirs", [])]
+    windows_engine(cfg, meta)
     if not vision:
         cfg.pop("vision", None)
         cfg["args"] = [a for a in cfg["args"] if a != "--vision"]
@@ -64,6 +67,38 @@ def config(setup, data, gpus=None, vision=True):
                  f"  STRATA_GGUF_PY={ROOT / 'third_party/llama.cpp/gguf-py'} .venv/bin/python tools/iq_pack.py "
                  f"--gguf {shard} --out {pack}" + (" --compat-bf16" if "unsloth" in pack.name else "") + " --experts-bin")
     return cfg
+
+
+def windows_engine(cfg, meta):
+    """An engine installed on Windows: the executables carry a .exe, the hipBLASLt table is the one of its own
+    hipBLASLt version (the engine refuses a table built for another), and the Linux-measured VRAM reserve / prefill
+    chunk are raised to Windows-stable values.  Nothing changes on Linux."""
+    if os.name != "nt":
+        return
+    for part in (cfg, cfg.get("vision") or {}):
+        exe = part.get("exe")
+        if exe and not Path(exe).is_file() and Path(exe + ".exe").is_file():
+            part["exe"] = exe + ".exe"
+    # Windows: the desktop compositor and the HIP runtime need more VRAM headroom than the Linux-measured configs
+    # reserve; with too little free VRAM a request's verify window pages to system RAM and never finishes (#2065, #267).
+    args = cfg.get("args") or []
+    if "--vram-reserve-mib" in args:
+        i = args.index("--vram-reserve-mib") + 1
+        if i < len(args) and int(args[i]) < 2048:
+            args[i] = "2048"
+    # Windows: prompt chunks of 8192+ tokens crashed the HIP engine (RX 7900 XTX, commit charge jumped ~70 GB, #1630);
+    # 7500 and below were stable.  Cap an explicit --prefill to 6144 (what `auto` stops at on Windows); leave `auto` as is.
+    if "--prefill" in args:
+        i = args.index("--prefill") + 1
+        if i < len(args) and args[i].isdigit() and int(args[i]) > 6144:
+            args[i] = "6144"
+    tuning, version = (cfg.get("env") or {}).get("STRATA_HIPBLASLT_TUNING"), meta.get("hipblaslt_version")
+    if not tuning or not version:
+        return
+    stem, _, tail = Path(tuning).name.rpartition("-")
+    same = Path(tuning).with_name(f"{stem}-{version}{Path(tail).suffix}")
+    if stem and same.name != Path(tuning).name and same.is_file():
+        cfg["env"]["STRATA_HIPBLASLT_TUNING"] = str(same)
 
 
 def main():

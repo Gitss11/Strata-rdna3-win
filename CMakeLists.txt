@@ -798,6 +798,10 @@ endif()
       message(WARNING "libhsa-runtime64 not found (set CMAKE_PREFIX_PATH to the ROCm root): STRATA_REFILL_SDMA=1 will fall back to hipMemcpyAsync")
       target_compile_definitions(strata PRIVATE STRATA_NO_HSA=1)
     endif()
+  elseif(STRATA_ENABLE_HIP AND WIN32)
+    # Windows: the TheRock SDK ships the HSA runtime but no hsa/hsa.h development headers, so the SDMA
+    # copier cannot compile; STRATA_REFILL_SDMA=1 falls back to hipMemcpyAsync (as when the lib is absent on Linux).
+    target_compile_definitions(strata PRIVATE STRATA_NO_HSA=1)
   endif()
   if(WIN32 AND STRATA_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first

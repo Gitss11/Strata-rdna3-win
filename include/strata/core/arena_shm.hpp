@@ -20,6 +20,12 @@
 #include <string>
 #include <sys/types.h>
 
+#if defined(_WIN32)
+// ArenaShm is Linux-only (open() refuses elsewhere); <sys/types.h> on Windows has no pid_t,
+// but the class definition still compiles there, so the keeper_ member needs a type.
+typedef int pid_t;
+#endif
+
 namespace strata::core {
 
 class ArenaShm {
