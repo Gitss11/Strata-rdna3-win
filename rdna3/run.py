@@ -81,17 +81,23 @@ def windows_engine(cfg, meta):
             part["exe"] = exe + ".exe"
     # Windows: the desktop compositor and the HIP runtime need more VRAM headroom than the Linux-measured configs
     # reserve; with too little free VRAM a request's verify window pages to system RAM and never finishes (#2065, #267).
+    # STRATA_WINDOWS_VRAM_RESERVE moves that floor (set it in the .bat): a lower floor leaves more VRAM for the expert
+    # cache (faster decode) but less headroom for a request's windows, so lower it only while a long prompt stays stable.
     args = cfg.get("args") or []
     if "--vram-reserve-mib" in args:
         i = args.index("--vram-reserve-mib") + 1
-        if i < len(args) and int(args[i]) < 2048:
-            args[i] = "2048"
+        floor = int(os.environ.get("STRATA_WINDOWS_VRAM_RESERVE") or 2048)
+        if i < len(args) and int(args[i]) < floor:
+            args[i] = str(floor)
     # Windows: prompt chunks of 8192+ tokens crashed the HIP engine (RX 7900 XTX, commit charge jumped ~70 GB, #1630);
     # 7500 and below were stable.  Cap an explicit --prefill to 6144 (what `auto` stops at on Windows); leave `auto` as is.
+    # STRATA_WINDOWS_PREFILL_CAP moves that cap without editing this file (set it in the .bat).  The crash above is
+    # a commit-charge blow-up, so a bigger page file, not just a bigger number, is what makes a bigger chunk possible.
     if "--prefill" in args:
         i = args.index("--prefill") + 1
-        if i < len(args) and args[i].isdigit() and int(args[i]) > 6144:
-            args[i] = "6144"
+        cap = int(os.environ.get("STRATA_WINDOWS_PREFILL_CAP") or 6144)
+        if i < len(args) and args[i].isdigit() and int(args[i]) > cap:
+            args[i] = str(cap)
     tuning, version = (cfg.get("env") or {}).get("STRATA_HIPBLASLT_TUNING"), meta.get("hipblaslt_version")
     if not tuning or not version:
         return
@@ -124,6 +130,13 @@ def main():
     os.chdir(ROOT)
     argv = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(path),
             "--host", a.host, "--port", str(a.port)]
+    if os.name == "nt":
+        # Windows: os.execv() starts serve/server.py and ends this process at once (#START-Q4 闪退).  A launcher
+        # (START-Q4.bat) then sees the command finish, closes its window, the server runs detached and any start-up
+        # error (busy port, not enough VRAM) disappears with it.  Waiting here keeps the window alive for the whole
+        # run: the progress is visible, Ctrl+C / closing the window stops the server, and the exit code comes back.
+        import subprocess
+        return subprocess.call(argv)
     os.execv(sys.executable, argv)
 
 

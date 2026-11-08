@@ -52,7 +52,7 @@
   "--mtp-q4",
   "all",
   "--prefill",
-  "32768",
+  "auto:16384",
   "--mtp-window",
   "4096",
   "--adapt-every",
