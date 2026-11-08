@@ -51,6 +51,8 @@ build-vision-cuda12.bat
 /engine/
 /engine-sycl/
 /engine-cuda12/
+# local fallback copy of the ready-made engine kept beside the self-compiled one (Windows rdna3 deployment)
+/engine-prebuilt-*/
 /build-release*/
 /dist/
 *.done
