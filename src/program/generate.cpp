@@ -1,3 +1,6 @@
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 #include "ggml.h"
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -170,7 +173,8 @@ double spec_cum_floor() {
     static const double v = [] { const char* e = std::getenv("STRATA_SPEC_CUM"); return e ? std::atof(e) : 0.0; }();
     return v;
 }
-// [claude] DP prompt path tunables: STRATA_DP_MIN (tokens from which a segment reads on both GPUs, default 16384),
+// [claude] DP prompt path tunables: STRATA_DP_MIN (tokens from which a segment reads on both GPUs; unset: 8000, which
+// dp_takes() then refuses below 8448 anyway - IQ3 2-GPU runs on that; an explicit value is floored at 8448),
 // STRATA_DP_PIPE_CHUNK (the layer pipeline's chunk for shorter segments, default 8192)
 // ([claude] issue #3: the floor is the shortest prompt the plan can take - two chunks, the last of kDpMinLast = 4224
 // tokens - not 4096; a smaller value only moved prompts it then refused)
@@ -2410,6 +2414,18 @@ static void prime_hw_queues() {
 #endif
 
 int main(int argc, char** argv) {
+#if !defined(_WIN32)
+    {   // core dumps (moon, owner-approved 2026-11-15; docs/HOSTS.md): the host's systemd-coredump stores a core only for a
+        // process whose soft RLIMIT_CORE is above 0 - the engine raises its own to 8 GiB (within the hard limit); the
+        // arena, the pinned blocks and the parked conversations are MADV_DONTDUMP, so a core holds the stacks and the rest
+        struct rlimit rl {};
+        if (getrlimit(RLIMIT_CORE, &rl) == 0) {
+            const rlim_t want = (rlim_t) 8 << 30;
+            rl.rlim_cur = rl.rlim_max == RLIM_INFINITY ? want : std::min<rlim_t>(want, rl.rlim_max);
+            (void) setrlimit(RLIMIT_CORE, &rl);
+        }
+    }
+#endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -2681,7 +2697,14 @@ int main(int argc, char** argv) {
             const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
             const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5)
                                      : (o.prefill_auto && env_max != nullptr ? std::atoll(env_max) : 8192);
-            o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
+            // [claude] 2026-11-10: an explicit ceiling above 32768 (auto:N / STRATA_PREFILL_AUTO_MAX) is kept on the 8192 grid up to
+            // 49152 - a 40-48K prompt then reads in one chunk instead of two (one expert-stream pass each: 1-GPU 32K -> 40K
+            // dipped 4-7%). 49152 is the last step before the R buffer (40 KB a token) passes 2 GiB; the scan still takes the
+            // largest chunk whose loan fits, so the loan, not this ceiling, decides on a smaller card.  (R2-L7: R is not the
+            // largest buffer - Qf (T x 12288 FP32) and GU (T x K x 1280 FP32) pass 2 GiB above 43,690 tokens, 2.42 GB at 49152,
+            // and Dm was already 3.36 GB at 32768; every size, offset and element count there is 64-bit or below 2^31.)
+            o.prefill_auto_max = want_max >= 32768 ? std::min<long long>(49152, want_max / 8192 * 8192)
+                                                   : want_max >= 16384 ? 16384 : 8192;
             o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
             {   // #1630: Windows HIP, RX 7900 XTX: a first long prompt at 8192-token chunks charged ~70 GB of commit and
                 // killed the engine; 7500 and below were flat.  A bare auto stops at 6144; a chunk the user names stays.
@@ -2917,7 +2940,9 @@ int main(int argc, char** argv) {
                         std::strncmp(od.gcnArchName, ad.gcnArchName, 7) != 0) { all_igpu = false; (void) cudaGetLastError(); break; }
                 }
             }
-            strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu);
+            int n_dev_all = 0;
+            if (cudaGetDeviceCount(&n_dev_all) != cudaSuccess) { n_dev_all = 0; (void) cudaGetLastError(); }
+            strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, n_dev_all, o.tensor_parallel != 0);
 #if defined(_WIN32)
             const bool win_host = true;
 #else
@@ -2975,6 +3000,23 @@ int main(int argc, char** argv) {
             o.prefill_chunk = 16384;
             o.prefill_gfx12_16k = true;
             std::fprintf(stderr, "strata generate: gfx12: --prefill auto may take chunks up to 16384 (STRATA_GFX12_CHUNK=0 keeps 8192)\n");
+        }
+        (void) cudaGetLastError();
+    }
+#endif
+#if defined(STRATA_USE_HIP)
+    if (o.prefill_auto_bare && o.prefill_auto_cap == 0 && o.tensor_parallel == 0) {
+        // [claude] 2026-11-11 (review 2, section 4): one discrete gfx1100 card (RX 7900 XTX): a bare `--prefill auto` may
+        // take chunks up to 49152 (what every aibox 1-GPU profile set as STRATA_PREFILL_AUTO_MAX since 11-11: 40K +5.7..+10.9%).
+        // The fit scan still takes the largest chunk whose loan fits.  STRATA_GFX1100_DEFAULTS=0 keeps 8192.
+        const char* d0 = std::getenv("STRATA_GFX1100_DEFAULTS");
+        int nd = 0;
+        cudaDeviceProp cp{};
+        if (!(d0 != nullptr && d0[0] == '0') && cudaGetDeviceCount(&nd) == cudaSuccess && nd == 1 &&
+            cudaGetDeviceProperties(&cp, 0) == cudaSuccess && cp.integrated == 0 && strata::kernels::gfx_arch_is(cp.gcnArchName, "gfx1100")) {
+            o.prefill_auto_max = 49152;
+            o.prefill_chunk = 49152;
+            std::fprintf(stderr, "strata generate: gfx1100, one card: --prefill auto may take chunks up to 49152 (STRATA_GFX1100_DEFAULTS=0 keeps 8192)\n");
         }
         (void) cudaGetLastError();
     }
@@ -5636,15 +5678,17 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: DP prompt path: CUDA%d's foreign session shares the TP session's %.0f MiB "
                                      "(STRATA_TP_SHARE_DP)\n", dev, (double) tp_arena_bytes[i] / 1048576.0);
             }
+            strata::core::SessionState& owner = i == 0 ? st0.ss : ss;
             if ((!shared && cudaMalloc(&buf, dbytes) != cudaSuccess) ||
-                strata::core::session_init(g, o.max_context, K, buf, dp_ss[i], lo, hi, rope) == 0) {
+                strata::core::session_init(g, o.max_context, K, buf, dp_ss[i], lo, hi, rope, owner.qsa_states) == 0) {
                 std::fprintf(stderr, "strata generate: DP prompt path: CUDA%d's session for layers [%lld, %lld) failed; "
                                      "DP off\n", dev, (long long) lo, (long long) hi);
                 cudaGetLastError();
                 ok = false;
                 break;
             }
-            strata::core::SessionState& owner = i == 0 ? st0.ss : ss;
+            // (stage A) session_init shared the owner's host copies already; this keeps the old contract for a state
+            // whose layout differed (it allocated its own and is pointed at the owner's, as before)
             for (int64_t q = dp_ss[i].qsa_ord0; q < dp_ss[i].qsa_ord0 + dp_ss[i].qsa_alloc; ++q)
                 dp_ss[i].qsa_states[q].host = owner.qsa_states[q].host;
             strata::core::session_zero(dp_ss[i], g, nullptr, i == 0 ? main_cs : st0.stream);
@@ -8023,7 +8067,13 @@ int main(int argc, char** argv) {
         if (!equal_chunks || tokens <= 0 || max_chunk <= 0) return plain;
         const int64_t n = tokens / max_chunk + (tokens % max_chunk != 0);
         const int64_t last = tokens - (n - 1) * max_chunk;
-        if (n <= 1 || last < strata::prefill::Prefill::stream_all_min_tokens()) return plain;
+        // [claude] 2026-11-11 STRATA_PREFILL_EQUAL_TAIL_MAX=<tokens> (default: no limit): the short-last-chunk exception only
+        // for chunks up to that size.  With STRATA_PREFILL_AUTO_MAX 49152 a 57K prompt read 49152 + 8185: the 49152 loan
+        // took 81% of a Q4 1-GPU cache, so both passes streamed nearly every expert (18.6 s against 15.35 s in two 28672
+        // chunks); past the limit the prompt is split evenly whatever its tail.  Default 32768 since 2026-11-11 (review 2,
+        // section 4: the unlimited default was the configuration that regressed)
+        static const int64_t equal_tail_max = [] { const char* v = std::getenv("STRATA_PREFILL_EQUAL_TAIL_MAX"); return v ? (int64_t) std::atoll(v) : (int64_t) 32768; }();
+        if (n <= 1 || (last < strata::prefill::Prefill::stream_all_min_tokens() && max_chunk <= equal_tail_max)) return plain;
         const int64_t per = tokens / n + (tokens % n != 0);
         const int64_t rounded = per > std::numeric_limits<int64_t>::max() - 255 ? per : ((per + 255) / 256) * 256;
         return std::min(max_chunk, rounded);
@@ -9784,6 +9834,13 @@ int main(int argc, char** argv) {
         bool tp_pre_ok = false;
         int64_t tp_pre_pages = 0;      // the host pages the precopy moved (valid for the next move to the TP sessions only)
         int64_t tp_moved_cells = -1;   // the cells of the last move to the TP sessions (the way back skips their pages)
+        // [claude] 2026-11-11 (review 2, R2-M1): the cells of a move back to the stages that only a checkpoint followed
+        // (the H1 move before checkpoint_at): both sides' host K/V pages below it are equal, and nothing has written the
+        // stages since, so the next move to the TP sessions skips them as the way back does (that move copied every
+        // page: +45 ms at a few K, +145 ms at 128K of first-token time on a short-message turn).  Set only by the H1
+        // site; cleared by every other move and every call that keeps the state on the stages (a batched part writes
+        // them), and at each request's start
+        int64_t tp_clean_cells = -1;
         std::string tp_pre_err;
         auto tp_pre_join = [&]() -> int64_t {   // the precopy's pages (0: none, or it failed)
             if (tp_pre_th.joinable()) tp_pre_th.join();
@@ -9795,7 +9852,7 @@ int main(int argc, char** argv) {
             return p;
         };
         auto tp_to = [&](bool want_tp, int64_t cells, std::string& e) -> bool {
-            if (!tp_on || tp_state_tp == want_tp) { if (tp_on && !want_tp) tp_pre_join(); return true; }
+            if (!tp_on || tp_state_tp == want_tp) { if (tp_on && !want_tp) { tp_pre_join(); tp_clean_cells = -1; } return true; }
             strata::core::SessionState* sst[2] = {&ss, &stages[0]->ss};
             const int sdev[2] = {0, stages[0]->dev};
             const int64_t slb[2] = {0, split_at[0]};
@@ -9807,7 +9864,10 @@ int main(int argc, char** argv) {
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "tensor parallel: a device sync failed before the state move"; return false; }
             }
             const int64_t PSc = strata::kernels::qsa_real_shapes().page_size;
-            const int64_t skip = want_tp ? pre : (tp_back_skip_env && tp_moved_cells > 0 && PSc > 0 ? tp_moved_cells / PSc : 0);
+            static const bool tp_fwd_skip = [] { const char* v = std::getenv("STRATA_TP_FWD_SKIP"); return v == nullptr || v[0] != '0'; }();
+            const int64_t clean = want_tp && tp_fwd_skip && tp_clean_cells > 0 && PSc > 0 ? std::min(tp_clean_cells, cells) / PSc : 0;
+            tp_clean_cells = -1;
+            const int64_t skip = want_tp ? std::max(pre, clean) : (tp_back_skip_env && tp_moved_cells > 0 && PSc > 0 ? tp_moved_cells / PSc : 0);
             if (!strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip)) return false;
             tp_moved_cells = want_tp ? cells : -1;
             tp_state_tp = want_tp;
@@ -10264,6 +10324,21 @@ int main(int argc, char** argv) {
             nf_hit = true;
             nan_flush = true;
             if (std::strcmp(what, "prompt") == 0) nf_prompt_windows = true;
+            return true;
+        };
+        // [claude] issue #18: a window's persistent kernel (STRATA_MEGAKERNEL) had a phase that never completed (another
+        // process held CUs): the window is wrong.  As for non-finite logits, none of its tokens goes out, the request ends
+        // (DONE nonfinite, which the server retries) and the next request reads its prompt from token 0; the persistent
+        // kernel is off for the rest of the process (the windows are captured again with the plain kernels), where the
+        // engine used to stop with an error.
+        auto mk_stall_hit = [&](strata::core::Verifier& v, const char* what) -> bool {
+            if (!v.megakernel_stall_take()) return false;
+            v.megakernel_off();
+            std::fprintf(stderr, "strata serve: a %s window's persistent kernel stalled (#18): its tokens are not emitted, the "
+                                 "request ends (DONE nonfinite) and the next request reads its prompt from token 0\n", what);
+            std::fflush(stderr);
+            nf_hit = true;
+            nan_flush = true;
             return true;
         };
         auto imgs_below = [&](const std::vector<ImgKey>& all, int64_t L) {
@@ -10851,11 +10926,14 @@ int main(int argc, char** argv) {
         // STRATA_REFILL_TRANCHES (default 4) parts; part t joins the tables after decode window (t + 1) * W, waited for
         // there - so which window an expert first runs on the GPU in does not depend on the copies' timing (#463).
         // Until then those experts run where any miss does.  The adaptive tier waits until every part has joined.
-        struct LateRow { int32_t i, slot; };
+        // [claude] review 2 R2-L1: a row also keeps its copy (dst / src / bytes; src null: copied and fenced on the part's HIP
+        // stream already) so a part whose SDMA copies failed or timed out is copied again instead of left lent out for good
+        struct LateRow { int32_t i, slot; uint8_t* dst = nullptr; const uint8_t* src = nullptr; size_t nb = 0; };
         struct LateTranche { cudaEvent_t ev = nullptr; int dev = -1; std::vector<int32_t>* tbl = nullptr;
                              std::vector<LateRow> rows; int64_t due = 0; int64_t pending = 0; cudaStream_t stream = nullptr;
                              uint64_t id = 0; strata::core::SdmaCopier* sd = nullptr; strata::core::SdmaCopier::Done done;
-                             bool bad = false; bool head = false; };
+                             bool bad = false; bool head = false;
+                             bool sd_lost = false; };   // [claude] R2-L1: its SDMA wait failed / timed out: the signal is not destroyed
         // STRATA_REFILL_SDMA=1: the refill copies go to the card's SDMA engine through HSA (strata/core/sdma_copy.hpp) instead
         // of hipMemcpyAsync, which ran them as copy kernels beside the decode windows' kernels here (every stage of a window
         // on that card 3-4x slower while ~14 GB streamed in).  The default stays hipMemcpyAsync.
@@ -10865,10 +10943,13 @@ int main(int argc, char** argv) {
             std::string e2;
             strata::core::SdmaCopier* c = strata::core::SdmaCopier::for_device(dev < 0 ? 0 : dev, e2);
             static std::set<int> said;
-            if (said.insert(dev).second)
-                std::fprintf(stderr, c != nullptr ? "strata serve: the late refill on CUDA%d goes to the SDMA engine through HSA (engine %d)\n"
-                                                  : "strata serve: the late refill on CUDA%d stays on hipMemcpyAsync: %s\n",
-                             dev < 0 ? 0 : dev, c != nullptr ? c->engine() : 0, e2.c_str());
+            if (said.insert(dev).second) {   // [claude] #14: the reason was printed as "(null)" (the engine number took its place)
+                if (c != nullptr)
+                    std::fprintf(stderr, "strata serve: the late refill on CUDA%d goes to the SDMA engine through HSA (engine %d)\n",
+                                 dev < 0 ? 0 : dev, c->engine());
+                else
+                    std::fprintf(stderr, "strata serve: the late refill on CUDA%d stays on hipMemcpyAsync: %s\n", dev < 0 ? 0 : dev, e2.c_str());
+            }
             return c;
         };
         // a part's completion counter for n copies (none: its event alone)
@@ -10893,17 +10974,38 @@ int main(int argc, char** argv) {
             return cudaMemcpyAsync(dst, src, nb, cudaMemcpyHostToDevice, t.stream) == cudaSuccess;
         };
         // whether a part's copies are all in (wait: block until they are)
+        // STRATA_REFILL_FAULT_TEST=1 (tests only): the first waited part reports a failed copy (exercises late_recover)
+        static bool late_fault = [] { const char* v = std::getenv("STRATA_REFILL_FAULT_TEST"); return v != nullptr && v[0] == '1'; }();
         auto late_ready = [&](LateTranche& t, bool wait) -> bool {
+            // [claude] review M5: wait reports a failed / lost copy (false), and the join then copies the part again
+            if (wait && late_fault) { late_fault = false; t.sd_lost = true; return false; }
             if (t.sd != nullptr) {
-                if (wait) t.sd->wait(t.done);
+                if (wait) { if (!t.sd->wait(t.done)) { t.sd_lost = true; return false; } }
                 else if (!t.sd->landed(t.done)) return false;
             }
             if (t.ev != nullptr) {
                 const strata::core::OnDevice on(t.dev);
-                if (wait) cudaEventSynchronize(t.ev);
+                if (wait) { if (cudaEventSynchronize(t.ev) != cudaSuccess) return false; }
                 else if (cudaEventQuery(t.ev) != cudaSuccess) return false;
             }
             return true;
+        };
+        // [claude] R2-L1: a part that did not land is copied again, synchronously on its HIP stream (the experts' arena source
+        // is stable; a recycled stage buffer was copied and fenced on that stream when it was issued).  true: every row is in.
+        // One overall deadline is not needed: a failed part blocks for its own 30 s wait at most once, then this copy.
+        auto late_recover = [&](LateTranche& t) -> bool {
+            const strata::core::OnDevice on(t.dev);
+            for (const LateRow& r : t.rows) {
+                if (r.src == nullptr) continue;
+                if (r.dst == nullptr || cudaMemcpyAsync(r.dst, r.src, r.nb, cudaMemcpyHostToDevice, t.stream) != cudaSuccess) return false;
+            }
+            return cudaStreamSynchronize(t.stream) == cudaSuccess;
+        };
+        // a part's SDMA counter: destroyed once nothing can still decrement it (a timed-out wait may have copies in flight)
+        auto late_sd_release = [&](LateTranche& t) {
+            if (t.sd == nullptr) return;
+            if (!t.sd_lost) t.sd->destroy(t.done);
+            else { static bool said = false; if (!said) { said = true; std::fprintf(stderr, "strata serve: an SDMA refill counter is kept (a copy may still be in flight)\n"); } }
         };
         std::vector<LateTranche> late;
         int64_t late_windows = 0;   // the decode windows run since this request's prompt was read
@@ -10989,13 +11091,18 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 while (t.pending > 0 && !late_q.empty()) late_pump((int64_t) late_q.front().nb);   // due before its copies all went: the rest now
+                if (!t.bad && !late_ready(t, true)) {   // [claude] review M5 / R2-L1: a failed copy: copied again
+                    const bool ok = late_recover(t);
+                    t.bad = !ok;
+                    std::fprintf(stderr, "strata serve: a late refill part did not land: its %zu rows %s\n", t.rows.size(),
+                                 ok ? "were copied again" : "stay out of the cache (the copy again failed too)");
+                }
                 if (!t.bad) {   // (bad: its event failed; nothing to wait for, the rows stay lent out)
-                    late_ready(t, true);
                     for (const LateRow& r : t.rows) (*t.tbl)[(size_t) r.i] = r.slot;
                     rows_joined += t.rows.size();
                 }
                 if (t.ev != nullptr) { const strata::core::OnDevice on(t.dev); cudaEventDestroy(t.ev); t.ev = nullptr; }
-                if (t.sd != nullptr) t.sd->destroy(t.done);
+                late_sd_release(t);
                 ++joined;
             }
             late.swap(keep);   // (the parts not joined were moved into `keep`: back, whether any joined or not)
@@ -11211,10 +11318,13 @@ int main(int argc, char** argv) {
                         std::string e2;
                         strata::core::SdmaCopier* sd = strata::core::SdmaCopier::for_device(dev, e2);
                         static std::set<int> said;
-                        if (said.insert(dev).second)
-                            std::fprintf(stderr, sd != nullptr ? "strata serve: the adaptive tier's copies on CUDA%d go to the SDMA engine through HSA (engine %d)\n"
-                                                               : "strata serve: the adaptive tier's copies on CUDA%d stay on hipMemcpyAsync: %s\n",
-                                         dev, sd != nullptr ? sd->engine() : 0, e2.c_str());
+                        if (said.insert(dev).second) {   // [claude] #14: (the same "(null)" reason as the late refill's line)
+                            if (sd != nullptr)
+                                std::fprintf(stderr, "strata serve: the adaptive tier's copies on CUDA%d go to the SDMA engine through HSA (engine %d)\n",
+                                             dev, sd->engine());
+                            else
+                                std::fprintf(stderr, "strata serve: the adaptive tier's copies on CUDA%d stay on hipMemcpyAsync: %s\n", dev, e2.c_str());
+                        }
                         asd.parts.push_back({sd, {}, dev, s.layer, 0, &asd});
                         part = &asd.parts.back();
                         if (asd.layers.empty() || asd.layers.back() != s.layer) asd.layers.push_back(s.layer);
@@ -12058,6 +12168,9 @@ int main(int argc, char** argv) {
         }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
+#if defined(STRATA_USE_HIP)
+        ::strata::hip_compat::host_lock_report("at READY");   // the one host memory lock line (hip_compat/host_lock.hpp)
+#endif
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
         std::string line;
@@ -13377,6 +13490,7 @@ int main(int argc, char** argv) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                     upload_mrope();
                     mrope_identity = true;
+                    // the server answers these at once (serve/server.py ERR_GOES_ON / ERR_GOES_ON_RE match this wording): keep them in step
                     std::printf("ERR %s\n", ve.c_str());
                     std::fflush(stdout);
                     continue;
@@ -13938,6 +14052,7 @@ int main(int argc, char** argv) {
             if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};
+            tp_clean_cells = -1;
             if (use_mtp) mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
@@ -14126,6 +14241,10 @@ int main(int argc, char** argv) {
                         e = "non-finite logits (#879)";
                         return false;
                     }
+                    if (mk_stall_hit(dv, "prompt")) {   // [claude] #18 (the same: the next request reads from 0)
+                        e = "the persistent kernel stalled (#18)";
+                        return false;
+                    }
                     // STRATA_LOGPOS=<path>: the teacher-forced log-probability of every token read here (every
                     // token is committed and nxt[t] is the prompt's own next token), appended to <path>; the last
                     // column is the log-probability of STRATA_LOGPOS_EXTRA (default 248046, <|im_end|>), so the
@@ -14289,7 +14408,14 @@ int main(int argc, char** argv) {
                 // windows lose more without it)
                 static const int64_t late_head2 = [] { const char* v = std::getenv("STRATA_REFILL_HEAD2"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) -1; }();
                 static const int64_t late_head2_min = [] { const char* v = std::getenv("STRATA_REFILL_HEAD2_MIN"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) INT64_MAX; }();
-                const int64_t head_want = late_head2 >= 0 && req_prompt_n >= late_head2_min ? late_head2 : late_head;
+                int64_t head_want = late_head2 >= 0 && req_prompt_n >= late_head2_min ? late_head2 : late_head;
+                // [claude] 2026-11-11 STRATA_REFILL_HEAD_BIG=<n slots> (with STRATA_REFILL_HEAD_BIG_CHUNK=<tokens>, default 32768):
+                // a part whose loan was laid out for a chunk above that (STRATA_PREFILL_AUTO_MAX past 32768: a 66-80K DP prompt in
+                // two 40K chunks instead of four) is bigger than the others; at least n of its rows join before the first token,
+                // so the first windows do not pay for the larger loan (Q4 2-GPU 72-80K: ms/window +3.4%, hit -1.7 pt without it)
+                static const int64_t late_head_big = [] { const char* v = std::getenv("STRATA_REFILL_HEAD_BIG"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0; }();
+                static const int64_t late_head_big_chunk = [] { const char* v = std::getenv("STRATA_REFILL_HEAD_BIG_CHUNK"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 32768; }();
+                if (late_head_big > 0 && p.lent_chunk > late_head_big_chunk) head_want = std::max(head_want, late_head_big);
                 // [claude] STRATA_REFILL_HEAD_TP_KEEP=<n slots> (P16K): after a prompt the TP prompt path read (both cards
                 // busy to its last layer, so neither card's loan went back during it), every lent row of a part but its
                 // n coldest joins before the first token; a part of at most n rows keeps the late refill as before.
@@ -14303,6 +14429,10 @@ int main(int argc, char** argv) {
                 if (paced && tpp_read_req && late_head_tp_keep >= 0 && req_prompt_n >= late_head_tp_min &&
                     rows.size() > (size_t) late_head_tp_keep)
                     head_n = std::max(head_n, rows.size() - (size_t) late_head_tp_keep);
+                // [claude] 2026-11-11 (review 2, R2-L2): the big head applies on its own, not only past STRATA_REFILL_HEAD_MIN
+                // (IQ3's 131072 would have turned it off at 66-80K, where the bigger loan is)
+                if (paced && late_head_big > 0 && p.lent_chunk > late_head_big_chunk)
+                    head_n = std::max(head_n, std::min(rows.size(), (size_t) late_head_big));
                 for (size_t t0 = 0, t = 0, step = head_n > 0 ? head_n : per; t0 < rows.size(); t0 += step, ++t, step = per) {
                     const bool is_head = head_n > 0 && t0 == 0;
                     LateTranche lt;
@@ -14322,7 +14452,17 @@ int main(int argc, char** argv) {
                             e = "prefill: a late refill copy has no source or slot";
                             return false;
                         }
-                        if (pace && !is_head) {
+                        // [claude] review M6: a recycled stage buffer is copied now, on this part's HIP stream, and fenced
+                        // there (#1237) - a paced or SDMA copy would read it after the source handed the buffer out again
+                        if (srcp->recycles(b)) {
+                            const strata::core::OnDevice on(lt.dev);
+                            if (cudaMemcpyAsync(dst, b, (size_t) nb, cudaMemcpyHostToDevice, lt.stream) != cudaSuccess) {
+                                e = std::string("prefill: a late refill copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                            srcp->note_async_read(b, lt.stream);
+                            if (lt.sd != nullptr) lt.sd->skip(lt.done, 1);   // the SDMA counter waits for this copy no more
+                        } else if (pace && !is_head) {
                             late_q.push_back({dst, b, (size_t) nb, tid, i, slot});
                             queued += nb;
                             ++lt.pending;
@@ -14330,8 +14470,7 @@ int main(int argc, char** argv) {
                             e = std::string("prefill: a late refill copy failed: ") + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
-                        srcp->note_async_read(b, nullptr);   // #1237
-                        lt.rows.push_back({i, slot});
+                        lt.rows.push_back({i, slot, dst, srcp->recycles(b) ? nullptr : b, (size_t) nb});
                     }
                     // paced: the window its last copy goes out in (fixed by the queue's bytes), then W more
                     // (landed: W windows from now for every part, then as its copies land)
@@ -14361,11 +14500,15 @@ int main(int argc, char** argv) {
                     bool join = t.head && !t.bad;
                     if (!join && late_join_now_env && late_landed_now() && t.pending == 0 && !t.bad) join = late_ready(t, false);
                     if (!join) { keep.push_back(std::move(t)); continue; }
-                    late_ready(t, true);
-                    for (const LateRow& r : t.rows) (*t.tbl)[(size_t) r.i] = r.slot;
-                    rows_joined += t.rows.size();
+                    if (!late_ready(t, true) && !late_recover(t)) {   // [claude] review M5 / R2-L1: copied again first
+                        std::fprintf(stderr, "strata serve: a refill head part did not land: its %zu rows stay out of the cache\n", t.rows.size());
+                        t.bad = true;
+                    } else {
+                        for (const LateRow& r : t.rows) (*t.tbl)[(size_t) r.i] = r.slot;
+                        rows_joined += t.rows.size();
+                    }
                     if (t.ev != nullptr) { const strata::core::OnDevice on(t.dev); cudaEventDestroy(t.ev); t.ev = nullptr; }
-                    if (t.sd != nullptr) t.sd->destroy(t.done);
+                    late_sd_release(t);
                     ++joined;
                 }
                 late.swap(keep);
@@ -14422,6 +14565,7 @@ int main(int argc, char** argv) {
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
+            bool lend_no_tp = false;   // [claude] review M1: lend lays this segment out for the usual read, not TP's
             auto lend = [&](int64_t a0, int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
@@ -14436,7 +14580,10 @@ int main(int argc, char** argv) {
                     // (a segment after the root checkpoint starts inside a block: an 8,448-token prompt left DP 8,191
                     // tokens, a 4,096 step under kDpMinLast, and the pipeline read it in the lent 4,224-token chunks)
                     const int64_t dp_n = tokens - dp_head(a0);
-                    if (tpp_takes(dp_n)) { want_full = std::min(o.prefill_chunk, tpp_chunk_for(dp_n, o.prefill_chunk)); tp_read = true; }   // [claude] TP prefill
+                    // [claude] STRATA_TP_PREFILL_OWNROWS: a prompt with picture rows is not read by run_tp (it declines them),
+                    // and the usual path cannot use a TP layout that holds only its own rows: that loan is laid out as DP's
+                    const bool tpp_pictures = strata::prefill::Prefill::tp_ownrows_env() && sp.embd_rows != nullptr;
+                    if (tpp_takes(dp_n) && !tpp_pictures && !lend_no_tp) { want_full = std::min(o.prefill_chunk, tpp_chunk_for(dp_n, o.prefill_chunk)); tp_read = true; }   // [claude] TP prefill
                     else if (dp_takes(dp_n, o.prefill_chunk)) want_full = std::min(o.prefill_chunk, dp_step_for(dp_n, o.prefill_chunk));
                     else want_full = std::min(want_full, pipe_chunk_for(tokens));
                 }
@@ -14575,6 +14722,26 @@ int main(int argc, char** argv) {
                 }
                 const bool planned = plan.chunk > 0;
                 const bool plan_single = planned && plan.single;
+                // [claude] review M1: with STRATA_TP_PREFILL_OWNROWS a TP loan holds only its path's own rows, which no other
+                // read can use. When the read does not go to run_tp after all (a planned segment, or run_tp declines: a
+                // card's loan halved below TP_MIN, a steered layer, ...), the loan goes back and is lent again laid out for
+                // the usual read - before, the request failed ("lays out TP reads only") instead of reading slower.
+                auto own_rows_back = [&](std::string& e2) -> bool {
+                    if (!strata::prefill::Prefill::tp_ownrows_env()) return true;
+                    bool tp_laid = false;
+                    for (PfPart& q : pf_parts) tp_laid = tp_laid || (q.first >= 0 && q.sp->tp_layout_now());
+                    if (!tp_laid) return true;
+                    for (int d : {0, stages[0]->dev}) {   // the head read on the old layout is done before it moves
+                        const strata::core::OnDevice on(d);
+                        if (cudaDeviceSynchronize() != cudaSuccess) { e2 = "prefill: a device sync failed before relending"; return false; }
+                    }
+                    std::fprintf(stderr, "strata serve: the TP loan is laid out again for the usual prompt path\n");
+                    lend_no_tp = true;
+                    const bool ok = lend(a0, b0 - a0, e2, planned ? plan.chunk : 0);   // a plan keeps its chunk
+                    lend_no_tp = false;
+                    return ok;
+                };
+                if (planned && dp_on && !own_rows_back(e)) return false;
                 if (b0 - a0 > req_chunk_len) {
                     req_chunk_len = b0 - a0;
                     req_chunk = planned ? std::min(plan.chunk, b0 - a0) : std::min(sp.chunk(), b0 - a0);
@@ -14615,6 +14782,7 @@ int main(int argc, char** argv) {
                     }
                     if (te.rfind("prefill TP: ", 0) != 0) { e = te; return false; }   // it ran: the state is not usable
                     std::fprintf(stderr, "strata serve: %s - the usual prompt path reads it\n", te.c_str());
+                    if (!own_rows_back(e)) return false;   // [claude] review M1
                     if (dp_takes(tn, o.prefill_chunk)) {
                         std::string de;
                         if (strata::prefill::Prefill::run_dp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
@@ -15168,6 +15336,12 @@ int main(int argc, char** argv) {
             if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             if (tp_on) tpv[0].set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             bool cancelled = false;
+            // todo 7 (Fable stall5 section 3): the prompt read failed on the host side - no CUDA fault (a refused
+            // allocation, a hand-off that could not grow): the request ends as a cancelled one does (the lent slots
+            // refilled, the session not kept live, the checkpoints taken before the failed part kept), with
+            // `ERR prompt read failed: <why>` as its one terminal line in place of DONE (and BADM), and the engine goes on
+            bool read_failed = false;
+            std::string read_err;
             tr("prompt start", n - 1);
             req_prompt_n = n;
             tpp_read_req = false;   // [claude] (set by this request's TP read)
@@ -15328,21 +15502,59 @@ int main(int argc, char** argv) {
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
                         std::fprintf(stderr, "strata serve: %s\n", err.c_str());
-                        std::printf("ERR %s\n", err.c_str());
-                        // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
-                        // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
-                        if (cudaPeekAtLastError() != cudaSuccess) {
-                            std::fflush(stdout);
-                            std::fflush(stderr);
-                            std::_Exit(1);
+                        // todo 7 (Fable item 7 review, E1): only this request fails, and the engine goes on, for an
+                        // ALLOW-LIST of host-side resource refusals, each proven by an injection test - everything else
+                        // (a broken invariant, a verifier that released its GPU waits, a failed batch window, a CUDA
+                        // fault) stays fail-stop as before: the engine exits and the server restarts it.  Add a prefix
+                        // here only with its own injection test (results/stall-20261115).
+                        static const char* const kGoesOn[] = {
+                            "prefill: the hand-off buffer could not grow",   // a refused pin + a failed pageable allocation
+                        };
+                        bool goes_on = false;
+                        for (const char* pre : kGoesOn) goes_on = goes_on || err.rfind(pre, 0) == 0;
+                        goes_on = goes_on && !batch_fatal;
+                        bool fault = cudaPeekAtLastError() != cudaSuccess;
+                        if (!fault && goes_on) {
+                            // a fault another thread's call returned (and cleared) shows in the devices' own state: every
+                            // device of the engine must finish its queued work cleanly before it takes another request
+                            for (int st = -1; st < (int) stages.size() && !fault; ++st) {
+                                const strata::core::OnDevice on(st < 0 ? 0 : stages[(size_t) st]->dev);
+                                fault = cudaDeviceSynchronize() != cudaSuccess;
+                            }
                         }
-                        return 1;
+                        if (fault || !goes_on) {
+                            std::printf("ERR %s\n", err.c_str());
+                            // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
+                            // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
+                            if (fault) {
+                                std::fflush(stdout);
+                                std::fflush(stderr);
+                                std::_Exit(1);
+                            }
+                            return 1;
+                        }
+                        std::fprintf(stderr, "strata serve: the prompt read failed with no CUDA fault: this request fails, "
+                                             "the engine goes on (todo 7)\n");
+                        read_failed = true;
+                        read_err = err;
+                        pp_exact = false;   // a part was in flight: the session is not exactly at pp_reached
+                        cancelled = true;   // the cancel's way out below: the lent slots refilled, no decode, nothing live
+                        break;
                     }
                     cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
                     break;
                 }
                 at = to;
                 tr("part done", at, to);
+                // [claude] review H1 (2026-11-10): a windows part under tensor parallel leaves the new state on the TP pair
+                // (tp_ss); checkpoint_at saves the stage sessions, so the state goes back to the stages first - else the
+                // checkpoint at turn_at / message_at holds a state that never read this part (a short last message)
+                const bool h1_back = tp_on && tp_state_tp && (to == turn_at || to == root_at || to == message_at || to == pin_at);
+                if (h1_back && !tp_to(false, to, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
+                if (h1_back) tp_clean_cells = to;   // (only a move back from the pair: a batched part left the TP side behind)
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
@@ -15381,7 +15593,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
-            std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
+            if (!read_failed) std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
             // tokens from merge_at on, the last one's output its first token)
@@ -16125,7 +16337,10 @@ int main(int argc, char** argv) {
                 }
             }
             tr("decode start", n);
-            if (tp_on && !pl_ran && !cancelled && produced_n < max_new && !tp_to(true, n, err)) {   // TENSOR PARALLEL: the state to the cards
+            // [claude] review M3: the stages hold [0, n - 1) here (the first window reads token n - 1): moving n recorded cell
+            // n - 1 as moved, and STRATA_TP_BACK_SKIP then skipped its page on the way back when n % page_size == 0 (stale K/V
+            // for the next live-continued turn)
+            if (tp_on && !pl_ran && !cancelled && produced_n < max_new && !tp_to(true, n - 1, err)) {   // TENSOR PARALLEL: the state to the cards
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
@@ -16220,7 +16435,7 @@ int main(int argc, char** argv) {
                             LateCopy c = *it;
                             c.tranche = nt->id;
                             ++nt->pending;
-                            nt->rows.push_back({c.i, c.slot});
+                            nt->rows.push_back({c.i, c.slot, c.dst, c.src, c.nb});
                             hot.push_back(c);
                             it = late_q.erase(it);
                         }
@@ -16448,7 +16663,10 @@ int main(int argc, char** argv) {
                 std::string commit_err;
                 const Clock::time_point tc0 = Clock::now();
                 dt_c_adapt += msx(tw1, tc0);
-                const bool nf_now = nonfinite_hit(dv, first_window ? "first decode" : "decode");   // (reads the window's flags only)
+                // [claude] #18: a stalled persistent kernel ends the request as non-finite logits do (its stall word is
+                // cleared, so the commit below runs: the next request reads from token 0 anyway)
+                const bool nf_now = mk_stall_hit(dv, first_window ? "first decode" : "decode") ||
+                                    nonfinite_hit(dv, first_window ? "first decode" : "decode");   // (reads the window's flags only)
                 const Clock::time_point tc1 = Clock::now();
                 dt_c_nf += msx(tc0, tc1);
                 bool commit_split = false;   // TP: card 0's commit in or beside the draft, card 1's after it
@@ -16555,7 +16773,9 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
-            late_apply(true);   // a short answer: the rest of the refill joins before the session is parked
+            // (review 2, P3, 2026-11-11: joining this after DONE measured no gain - 30K / 60K prompts, 8-token answers, IQ3 / Q4
+            // 2-GPU, wall -0.3 .. +1.2% median of 8 - so it stays here)
+            late_apply(true);
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
             if (!dv.wait_commit(err)) {
@@ -16747,7 +16967,9 @@ int main(int argc, char** argv) {
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
+            if (read_failed)   // todo 7: the request's one terminal line (the server: no DONE follows an ERR)
+                std::printf("ERR prompt read failed: %s\n", read_err.c_str());
+            else std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
@@ -16847,7 +17069,7 @@ int main(int argc, char** argv) {
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
                 }
-                std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
+                if (!read_failed) std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);   // (todo 7: its ERR ended it)
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
                     rows_wait_t = Clock::now();
@@ -16868,7 +17090,7 @@ int main(int argc, char** argv) {
                          (long long) n, (long long) resume, read_txt, prompt_ms,
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
-                         (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
+                         (long long) draft_offered, checks.size(), read_failed ? " (failed)" : cancelled ? " (cancelled)" : "");
             if (serve_adapt_drain_ms >= 1.0)
                 std::fprintf(stderr, "strata serve: the request first waited %.0f ms for the adaptive tier's round in flight\n",
                              serve_adapt_drain_ms);

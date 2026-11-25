@@ -226,7 +226,9 @@ inline bool g_qfuse_hc() {
 }
 // STRATA_MEGAKERNEL=1 (opt-in): a GDN layer's dense chain (q8_1 quantize, qkv/z GEMVs, conv + a/b, recurrence + norm,
 // out GEMV) as one persistent kernel instead of six nodes (megakernel_gdn.cu; bitwise the six - mk_gdn_parity)
-inline bool g_megakernel() { static const bool on = [] { const char* v = std::getenv("STRATA_MEGAKERNEL"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+// [claude] issue #18: g_mk_off - a window's persistent kernel stalled once (Verifier::megakernel_off): off for the process
+std::atomic<bool> g_mk_off{false};
+inline bool g_megakernel() { static const bool on = [] { const char* v = std::getenv("STRATA_MEGAKERNEL"); return v != nullptr && std::atoi(v) != 0; }(); return on && !g_mk_off.load(std::memory_order_relaxed); }
 // fork 34a35db + b063c13 (Eddoursul), STRATA_SIDE_MIXER=1 / =2: the mixer's work that reads only the layer's input on
 // branches of the window's graph (bitwise the same outputs); 0 = in line, and no branch stream is created.  Unset: 2 on a
 // compute capability 12.0 card (sm120_series.hpp; STRATA_SM120_PERF=0 turns it off), 0 elsewhere.
@@ -270,7 +272,17 @@ bool env_on(const char* name) {
     return e != nullptr && e[0] != 0 && e[0] != '0';
 }
 #if defined(STRATA_USE_HIP)
-const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
+// [claude] issue #12: on Windows (WDDM) the default mapped words are not coherent - the host and the GPU read the ring word
+// differently and about 1 run in 4 stalled in the last verify window of a 32K prompt; the coherent words removed it (0 of 10)
+// and decoded 8-18% faster.  So Windows takes them by default (STRATA_VERIFY_COHERENT=0 turns it off); Linux is unchanged.
+const bool g_coherent = [] {
+#if defined(_WIN32)
+    const char* e = std::getenv("STRATA_VERIFY_COHERENT");
+    return e == nullptr || e[0] != '0';
+#else
+    return env_on("STRATA_VERIFY_COHERENT");
+#endif
+}();
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
@@ -462,7 +474,7 @@ bool one_token_self_commit() {
 bool mapped(size_t bytes, void** h, void** d) {
 #if defined(STRATA_USE_HIP)
     if (g_coherent) {
-        if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
+        if (::strata::hip_compat::host_alloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
                                         (peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess)
             return false;
         std::memset(*h, 0, bytes);
@@ -1558,6 +1570,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 if (use_mk) {
+                    mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs a;
                     a.x = xm; a.xq = xq_; a.w_qkv = wqkv->native_data; a.w_z = wg->native_data; a.w_out = wout->native_data;
                     a.m_qkv = mkmat_of(wqkv); a.m_z = mkmat_of(wg); a.m_out = mkmat_of(wout);
@@ -3921,7 +3934,12 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
             const OnDevice on(x->device_);
             const cudaError_t le = cudaGraphLaunch(x->ex(T), x->cs_);
             x->trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-            if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+            if (le != cudaSuccess) {
+                err = std::string("verify: launch: ") + cudaGetErrorString(le);
+                // [claude] review M4: the card launched first spins on the rings: let it go (else ~Verifier waits forever)
+                for (Verifier* y : v) if (y != x) (void) y->release_gpu_waits(5000);
+                return false;
+            }
             (void) cudaStreamQuery(x->cs_);
         }
         ms_launch += ms_since(tl);
@@ -3929,8 +3947,12 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
     // the card whose layers come first is served first (its layer 0 gathers the PLE rows for both)
     Verifier* first = tp_lb_ <= tp_peer_->tp_lb_ ? this : tp_peer_;
     Verifier* second = first == this ? tp_peer_ : this;
-    if (!first->serve_rings(T, pool, user, do_ple, ple_rows, second, err)) return false;
-    if (!second->serve_rings(T, pool, user, false, nullptr, nullptr, err)) return false;
+    // [claude] review M4: a failure while serving leaves both windows spinning: release both cards' waits
+    if (!first->serve_rings(T, pool, user, do_ple, ple_rows, second, err) ||
+        !second->serve_rings(T, pool, user, false, nullptr, nullptr, err)) {
+        for (Verifier* x : v) (void) x->release_gpu_waits(5000);
+        return false;
+    }
     progress_at("verify window: waiting for the GPUs to finish the window", (int64_t) T);
     for (Verifier* x : v) {
         const OnDevice on(x->device_);
@@ -4120,12 +4142,49 @@ bool Verifier::commit(int n_keep, std::string& err) {
     return nx == nullptr || nx->commit(n_keep, err);
 }
 
+bool Verifier::megakernel_stall_take() {
+    bool hit = false;
+    for (Verifier* v : {this, tp_ ? tp_peer_ : nullptr}) {
+        if (v == nullptr || v->h_mk_stall_ == nullptr) continue;
+        const unsigned w = *(volatile unsigned*) v->h_mk_stall_;
+        if (w != 0) {
+            std::fprintf(stderr, "strata verify: STRATA_MEGAKERNEL: phase %u of the persistent kernel never completed on CUDA%d "
+                                 "(not every block was resident: another kernel held CUs)\n", w - 1, v->device_);
+            *(volatile unsigned*) v->h_mk_stall_ = 0;
+            hit = true;
+        }
+    }
+    static const long test_n = [] { const char* e = std::getenv("STRATA_TEST_MK_STALL"); return e != nullptr ? std::atol(e) : 0L; }();
+    static long test_seen = 0;
+    if (test_n > 0 && g_megakernel() && (mk_in_graph_ || (tp_ && tp_peer_ != nullptr && tp_peer_->mk_in_graph_)) && ++test_seen == test_n) {
+        std::fprintf(stderr, "strata verify: STRATA_TEST_MK_STALL=%ld: this window reports a persistent-kernel stall\n", test_n);
+        hit = true;
+    }
+    return hit;
+}
+
+void Verifier::megakernel_off() {
+    if (!g_mk_off.exchange(true))
+        std::fprintf(stderr, "strata verify: STRATA_MEGAKERNEL is off for the rest of this process: the windows are captured "
+                             "again with the plain kernels (issue #18)\n");
+    for (Verifier* v : {this, tp_ ? tp_peer_ : nullptr}) {
+        if (v == nullptr) continue;
+        const OnDevice on(v->device_);
+        if (v->cs_) (void) cudaStreamSynchronize(v->cs_);
+        v->mk_in_graph_ = false;
+        for (auto* arr : {v->exec_, v->exec_nr_, v->exec_l_, v->exec_nr_l_})
+            for (int t = 0; t < 9; ++t)
+                if (arr[t] != nullptr) { (void) cudaGraphExecDestroy(arr[t]); arr[t] = nullptr; }
+    }
+}
+
 bool Verifier::commit_one(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     if (h_mk_stall_ != nullptr && *(volatile unsigned*) h_mk_stall_ != 0) {   // the window just read is wrong: never commit it
         err = "verify: STRATA_MEGAKERNEL: phase " + std::to_string(*(volatile unsigned*) h_mk_stall_ - 1) +
               " of the persistent kernel never completed (not every block was resident: another kernel held CUs)";
+        *(volatile unsigned*) h_mk_stall_ = 0;   // [claude] review M7: reported - the next window may run (it was sticky)
         return false;
     }
     const Clock::time_point t0 = Clock::now();
@@ -5197,6 +5256,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     if (commit_exec_ == nullptr || ev_commit_ == nullptr) { err = "verify: pipelined commit not prepared"; return false; }
     if (h_mk_stall_ != nullptr && *(volatile unsigned*) h_mk_stall_ != 0) {
         err = "verify: STRATA_MEGAKERNEL: a phase of the persistent kernel never completed";
+        *(volatile unsigned*) h_mk_stall_ = 0;   // [claude] review M7: reported, not sticky
         return false;
     }
     const Clock::time_point t0 = Clock::now();
