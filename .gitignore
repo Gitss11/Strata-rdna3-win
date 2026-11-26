@@ -49,9 +49,6 @@ build-vision-cuda12.bat
 
 # setup.py outputs (engine, downloads) and release builds
 /engine/
-/engine-dsv41/
-# DeepSeek-V4.1: the generated readiness marker (machine-specific pack paths and hashes)
-/rdna3/configs/dsv41-ready.json
 /engine-sycl/
 /engine-cuda12/
 # local fallback copy of the ready-made engine kept beside the self-compiled one (Windows rdna3 deployment)
