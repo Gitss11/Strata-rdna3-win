@@ -9,6 +9,7 @@
 //
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
+#include <cstdio>
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
@@ -92,6 +93,22 @@ public:
     /// stages only the experts it routes to.  1024, or STRATA_PREFILL_STREAM_MIN, or the CPU share's limit once that
     /// is armed (3072 when STRATA_PREFILL_CPU_SHARE is set).
     static int64_t stream_all_min_tokens();
+    /// [claude] planner step 1b: the part's plan sets the staged threshold (the chunk size from which a chunk streams every
+    /// expert: stream_all_min_tokens) and the routed walk's limit (STRATA_FUSED_ROUTED_MAX) for the part's layout and
+    /// read; 0 = none (today's rule: STRATA_PREFILL_STREAM_MIN, the CPU share's limit, 1024; FUSED_ROUTED_MAX, 2048).
+    /// The threshold a layout was laid out with is recorded (layout_stream_min) and run() refuses a part whose
+    /// threshold differs from it (review 1 M1: the fused layouts keep MMQ buffers for stream_all_min - 1 rows only).
+    static void set_part_stream_min(int64_t tokens);
+    /// [claude] planner rev 5: a staged chunk's per-expert routed-token counts per layer go to f (developer flag --dump-prompt-counts)
+    static void set_count_dump(std::FILE* f);
+    /// [claude] planner rev 5 apply: the load's derived staged limit (the CPU share's limit) from here on
+    static void set_derived_stream_min(int64_t tokens);
+    static int64_t legacy_stream_min_tokens();   ///< the threshold without a part's plan (today's rule)
+    static void set_part_walk_max(int64_t tokens);
+    static int64_t walk_max_tokens();            ///< the routed walk's limit in force (the part's plan, else today's)
+    static int64_t legacy_walk_max_tokens();
+    int64_t layout_stream_min() const;
+    bool layout_stream_min_forced() const;
     /// --prefill-pipe (opt-in): the chunk a layer split's first stage reads an `n`-token prompt in, for `stages`
     /// stages, chunks of at most `cap` (the buffers' size) and a stage-chunk cost of b + a C with b/a = `ratio` tokens
     /// (0: unknown - STRATA_PREFILL_EQUAL's rule: the same chunk count as `cap` gives, evened out when its last chunk
@@ -188,9 +205,21 @@ public:
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
     /// [rows][layers][n_embd] device, rows, first position, err) runs with the stream synchronized.  clear_taps frees the staging.
-    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; }
+    /// `block_input` (--draft-tap block-input, core/tap_plan.hpp): each id names the block input of the layer after it (the attention input
+    /// after the hyper-connection mix and per-stream norm: `mixed`) instead of the layer's completed output - the same tensor the verifier taps.
+    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows, bool block_input = false) {
+        tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_block_ = block_input;
+    }
     void clear_taps();
+    /// [claude] df2q4 serve: allocate the tap staging (cap_rows x n_taps x n_embd floats) now, before the expert cache takes the VRAM,
+    /// instead of at the first chunk that taps.  A later set_taps with cap_rows at most this keeps it.
+    bool reserve_taps(int64_t n_taps, int64_t cap_rows, int64_t n_embd, std::string& err);
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
+    /// [claude] df2q4 TP: a layer split's stage taps its own layers too (off: only a path that reads every layer taps).  Each stage then
+    /// calls on_taps with the slots of the layers it read (tap_mask(): bit i = tap i), the earlier stage before it hands the chunk on;
+    /// the caller puts the stages' slots together.
+    void set_tap_partial(bool on) { tap_partial_ = on; }
+    uint32_t tap_mask() const { return tap_mask_; }
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
@@ -256,6 +285,20 @@ public:
     /// download a chunk).  generate.cpp refills a long prompt's lent cache slots in this order (STRATA_REFILL_OVERLAP).
     void route_hist_enable(bool on) { route_hist_on_ = on; }
     const std::vector<int32_t>& route_hist() const { return route_hist_; }
+    /// [claude] planner step 1: what the last run() / run_impl() really did per chunk (the decisions made inside the
+    /// prompt kernels), for the per-part plan log line next to the planned values.  Accumulated over every run_impl of
+    /// this instance (a DP / TP read calls it per chunk); the serve loop resets it before each part.  Read only.
+    struct RunFacts {
+        int32_t chunks = 0;        ///< chunks read
+        int32_t stream_all = 0;    ///< chunks that streamed every non-resident expert
+        int32_t staged = 0;        ///< chunks staged after their routing (the CPU share's range)
+        int32_t walk = 0;          ///< chunks on the routed walk (STRATA_FUSED_ROUTED)
+        int32_t helped = 0;        ///< chunks with the layer split's help (the idle stage streams a share)
+        int32_t ring = 0;          ///< the ring slots the layout holds (m.ring)
+        int64_t first_chunk = 0;   ///< the first chunk's tokens
+    };
+    const RunFacts& run_facts() const { return run_facts_; }
+    void reset_run_facts() { run_facts_ = RunFacts{}; }
     void route_hist_reset() { std::fill(route_hist_.begin(), route_hist_.end(), 0); }
     /// With STRATA_PREFILL_CPU_SHARE set and `applies` (a pool will be set): the chunks staged after their routing - the
     /// only ones the share applies to - go up to STRATA_PREFILL_CPU_SHARE_MAX tokens (default 3072) instead of 1024.
@@ -309,12 +352,24 @@ public:
     /// not (every other read's: no TP bytes in their loans); tp_layout_now: this path's current layout has them
     static void set_tp_layout(bool on);
     bool tp_layout_now() const;
+    /// [claude] loan-20261128: the most prompt rows the drafter's K/V batch takes (--mtp-window + 64; 0: no drafter;
+    /// -1: unknown = every row).  A compact TP region keeps room for that batch at the size the earlier layout gave it.
+    static void set_mtp_rows(int64_t rows);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4pf2-20261206 PROMPT POOL (a selected geometry only): extra VRAM copies of experts this path's cache does
+    /// not hold (a TP-by-id card holds half of every layer; its layer split stage's other half lives here, so the layer
+    /// split prompt streams nothing).  `map[l * n_expert + e]`: index into `ptrs`, or -1.  The prompt path reads its
+    /// residency as the decode table it was given (init's host_res, read live at every prompt) plus these.
+    void set_prompt_pool(std::vector<int32_t> map, std::vector<const uint8_t*> ptrs);
+    int64_t prompt_pool_size() const;
+#endif
 
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     bool route_hist_on_ = false;                     ///< route_hist_enable
+    RunFacts run_facts_;                             ///< [claude] planner step 1: run_facts()
     std::vector<int32_t> route_hist_;                ///< route_hist
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
@@ -355,6 +410,9 @@ private:
     bool tp_gdn_back(std::string& err);                                  // each GDN layer's other head half to its owner
     bool dp_publish(int64_t l, int64_t k, int64_t p0, int64_t T, std::string& err);
     std::vector<int> tap_layers_;
+    bool tap_block_ = false;            ///< set_taps(..., block_input)
+    bool tap_partial_ = false;          ///< set_tap_partial
+    uint32_t tap_mask_ = 0;             ///< the taps this read writes (the layers of its stage range)
     int64_t tap_first_ = 0, tap_cap_ = 0;
     float* tap_dev_ = nullptr;
     Prefill* next_ = nullptr;

@@ -1,3 +1,4 @@
+#include <chrono>
 // src/kernels/ngram.cpp - P2.S4: the PLE n-gram hash and the IQ4_NL table read.
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
@@ -59,6 +60,30 @@ PleConsts ple_artifact_consts() {
         c.offset[i] = offset[i];
     }
     return c;
+}
+
+bool ple_consts_from_arrays(const std::vector<uint64_t>& mult, const std::vector<uint64_t>& vocab,
+                            const std::vector<uint64_t>& offset, uint64_t table_rows, PleConsts& out, std::string& err) {
+    if (mult.size() != (size_t) NGRAM_SIZE || vocab.size() != (size_t) PLE_N_HEADS || offset.size() != (size_t) PLE_N_HEADS) {
+        err = "the PLE metadata holds " + std::to_string(mult.size()) + " multipliers, " + std::to_string(vocab.size()) +
+              " head sizes and " + std::to_string(offset.size()) + " head offsets; the engine needs " +
+              std::to_string(NGRAM_SIZE) + ", " + std::to_string(PLE_N_HEADS) + " and " + std::to_string(PLE_N_HEADS);
+        return false;
+    }
+    PleConsts c{};
+    for (int i = 0; i < NGRAM_SIZE; ++i) c.mult[i] = mult[i];
+    for (int h = 0; h < PLE_N_HEADS; ++h) {
+        if (vocab[h] == 0) { err = "PLE head " + std::to_string(h) + " has a hash modulus of 0"; return false; }
+        if (table_rows != 0 && (offset[h] > table_rows || vocab[h] > table_rows - offset[h])) {
+            err = "PLE head " + std::to_string(h) + " (offset " + std::to_string(offset[h]) + ", " + std::to_string(vocab[h]) +
+                  " rows) reaches past the table's " + std::to_string(table_rows) + " rows";
+            return false;
+        }
+        c.vocab[h] = vocab[h];
+        c.offset[h] = offset[h];
+    }
+    out = c;
+    return true;
 }
 
 uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
@@ -242,6 +267,9 @@ struct PleTable::Impl {
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool io_thread = false;           // [claude] q4pf5: the reader has its worker (its issue/collect are thread-safe)
+#endif
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
 };
 
@@ -351,6 +379,9 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             return false;
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+#if __has_include("strata/core/geometry_selected.hpp")
+        impl_->io_thread = io.io_thread;
+#endif
         impl_->n_rows = n_rows;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
@@ -536,7 +567,11 @@ bool PleTable::collect(float* out2560, std::string& err) {
 }
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::unique_lock<std::recursive_mutex> lk(impl_->mu);
+#else
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#endif
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
@@ -572,11 +607,26 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 return true;
             }
         }
+        const auto tq0 = std::chrono::steady_clock::now();   // [claude] q4tpidle P2 probe (STRATA_PLE_TIMING)
         wait_prefetches();
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4pf5: the two TP paths gather their halves of a chunk at once: the table lock covers the issue only, so
+        // the second path's rows are in flight beside the first's instead of after them (a fresh 16K prompt: 166 + 205 ms
+        // of reads back to back).  The threaded reader's issue/collect take its own lock; the rest here is local.
+        if (impl_->io_thread) lk.unlock();
+#endif
         if (!impl_->reader.collect(ticket, err)) return false;
+        const auto tq1 = std::chrono::steady_clock::now();
         for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
+        if (static const bool dbg = std::getenv("STRATA_PLE_TIMING") != nullptr; dbg)
+            std::fprintf(stderr, "strata ple table: %zu rows read in %.1f ms, decoded in %.1f ms\n", n,
+                         std::chrono::duration<double, std::milli>(tq1 - tq0).count(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq1).count());
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!lk.owns_lock()) lk.lock();
+#endif
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
@@ -618,6 +668,29 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 }
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
+
+// [claude] q4r1: the row cache image (the planner's start reads leave no PLE rows behind: probe_restore.hpp)
+bool PleTable::row_cache_save(std::vector<uint8_t>& image, std::string* why) const {
+    if (impl_ == nullptr || impl_->mode != PleIo::Direct || !impl_->reader.is_open() || impl_->reader.cache_capacity() == 0) {
+        if (why) *why = "no row cache (mmap mode or capacity 0)";
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->reader.cache_save(image, why);
+}
+bool PleTable::row_cache_load(const std::vector<uint8_t>& image, std::string* why) {
+    if (impl_ == nullptr || impl_->mode != PleIo::Direct || !impl_->reader.is_open() || impl_->reader.cache_capacity() == 0) {
+        if (why) *why = "no row cache";
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->reader.cache_load(image, why);
+}
+uint64_t PleTable::row_cache_hash() const {
+    if (impl_ == nullptr || impl_->mode != PleIo::Direct || !impl_->reader.is_open() || impl_->reader.cache_capacity() == 0) return 0;
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->reader.cache_hash();
+}
 
 std::string PleTable::io_report() const {
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};

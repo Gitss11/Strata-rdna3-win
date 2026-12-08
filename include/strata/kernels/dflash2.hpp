@@ -44,6 +44,18 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream);
 
+/// [claude] df2q4: df2_attention for a drafter of `kv_heads` K/V heads with `gqa` query heads each: q [8][kv_heads * gqa][128], kblk / vblk
+/// [8][kv_heads][128], the rings head-major [kv_heads][ring_slots][128]; the output rows are kv_heads * gqa * 128 wide.  A block of the kernel
+/// still takes 32 queries of one K/V head (one key tile shared by them); a K/V head with more than 32 queries (gqa * 8 rows) is split over
+/// gqa * 8 / 32 blocks.  part: kDf2MaxChunks x (kv_heads * gqa * 8) x 130 floats.
+///   (8, 4)  Qwen3.8-Flash-Next's drafter: exactly df2_attention (the same kernels, the same launch).
+///   (2, 8)  Qwen4-35B-A3B's drafter (RadixArk/Qwen4-35B-A3B-Dflash2: 16 heads, 2 K/V heads, 64 queries per K/V head = 2 blocks): compiled
+///           only into a build whose geometry is not Flash-Next's (-DSTRATA_GEOMETRY=q4_lite), so the default build's code objects are unchanged.
+/// df2_attention_supported says whether this build has the pair; df2_attention_gqa throws for one it does not have.
+bool df2_attention_supported(int kv_heads, int gqa);
+void df2_attention_gqa(int kv_heads, int gqa, const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
+                       const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd, void* stream);
+
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
 /// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)
@@ -79,6 +91,34 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4tp2 (selected-geometry builds only): the draft head split over a tensor-parallel pair.  df2_topk's first pass over the
+/// blocks [blk0, blk0 + nblk) of a row of n logits (kDf2TopBlocks blocks of ceil(n / kDf2TopBlocks)); the logits of row r start at
+/// logits + r * ld and hold columns from blk0's first on.  The partials go to `scratch` in df2_topk's layout (values, then global indices).
+void df2_topk_part_range(const float* logits, int64_t ld, int n, int blk0, int nblk, int rows, uint32_t* scratch, void* stream);
+/// df2_topk's merge over the partials of blocks [0, split) in scratch_a and [split, kDf2TopBlocks) in scratch_b (may be mapped host
+/// memory): the same picks as df2_topk over the whole row.
+void df2_topk_merge2(const uint32_t* scratch_a, const uint32_t* scratch_b, int split, const int32_t* idx_map, int rows, float* val, int32_t* tok,
+                     void* stream);
+
+/// [claude] q4dfuse (selected-geometry builds only): a drafter GEMM (df2_gemm's arithmetic) and the elementwise step after it in one
+/// launch, bitwise the separate launches.  The GEMM reads xq_in / xd_in (planar, 8 columns unless noted); the step writes xq / xd, which
+/// must not overlap xq_in / xd_in.  `cnt`: launch-private counters, zero before the launch and zero after it (a K/V head or quant block each).
+bool df2_fused_supported(int n_in, int H, int group, int I);
+/// akp / mkp (n_out = 4 * H / group: [2 taps][groups] prepare, then finish) -> m.y, then df2_conv_quant(x, m.y, 4 * H / group, base, 8, H, group).
+void df2_gemm_conv_quant(const Df2Mat& m, const void* xq_in, const float* xd_in, int n_in, const float* x, const float* base, int H, int group, void* xq,
+                         float* xd, void* stream);
+/// gate, up (n_out I each) -> gate.y / up.y, then df2_swiglu_quant(gate.y, up.y, 8, I).  cnt: I / 32 words.
+void df2_gemm_swiglu_quant(const Df2Mat& gate, const Df2Mat& up, const void* xq_in, const float* xd_in, int n_in, uint32_t* cnt, void* xq, float* xd,
+                           void* stream);
+/// q, k, v -> their y, then df2_norm_rope_qk(q.y, k.y, gq, gk, table, qo, ko, 8, q heads, k heads).  cnt: q heads + k heads words.
+void df2_gemm_qkv_norm_rope(const Df2Mat& q, const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, const float* gq, const float* gk,
+                            const float* table, float* qo, float* ko, float eps, uint32_t* cnt, void* stream);
+/// The context's k, v (ncols columns) -> their y, then df2_kv_ring(k.y, v.y, gk, pos, table, kring, vring, slots, ncols, heads).  cnt: heads words.
+void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, int ncols, const float* gk, const int32_t* pos,
+                      const float* table, float* kring, float* vring, int slots, float eps, uint32_t* cnt, void* stream);
+#endif
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes

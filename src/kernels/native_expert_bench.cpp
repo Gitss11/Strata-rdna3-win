@@ -45,7 +45,9 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    // Flash-Next's expert geometry; [claude] q4lat: BENCH_H / BENCH_FF for another one (Qwen4: 2048 / 512)
+    const int64_t H = std::getenv("BENCH_H") ? std::atoll(std::getenv("BENCH_H")) : 2560,
+                  FF_FULL = std::getenv("BENCH_FF") ? std::atoll(std::getenv("BENCH_FF")) : 640, FF = FF_FULL;
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -94,7 +96,12 @@ int main(int argc, char** argv) {
         float* dout;
         unsigned long long* dptr;
         int32_t *dstart, *dn, *ddst, *dtok;
-        cudaMalloc((void**) &dblob, blobs.size());
+        // [claude] q4exp: BENCH_ROT=n - n copies of the blobs, the calls rotate through them (n x G x ~2 MB > the 96 MB
+        // Infinity Cache: the weights stream from DRAM as in the engine, where a layer's experts are not cache-resident)
+        const int ROT = std::getenv("BENCH_ROT") ? std::max(1, std::atoi(std::getenv("BENCH_ROT"))) : 1;
+        std::vector<unsigned long long*> dptrs(ROT);
+        int rot_i = 0;
+        cudaMalloc((void**) &dblob, blobs.size() * ROT);
         cudaMalloc(&dx, x.size() * 4);
         cudaMalloc(&dxq, (size_t) NTOK * H / 32 * 36);
         cudaMalloc(&dscr, K::native_expert_scratch_bytes(CAPE, FF));
@@ -114,6 +121,13 @@ int main(int argc, char** argv) {
         }
         start[G] = NE;
         cudaMemcpy(dblob, blobs.data(), blobs.size(), cudaMemcpyHostToDevice);
+        for (int r = 0; r < ROT; ++r) {
+            cudaMalloc((void**) &dptrs[r], (size_t) G * 8);
+            std::vector<unsigned long long> pr(ptr);
+            for (auto& v : pr) v += (unsigned long long) r * blobs.size();
+            if (r) cudaMemcpy(dblob + (size_t) r * blobs.size(), blobs.data(), blobs.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dptrs[r], pr.data(), (size_t) G * 8, cudaMemcpyHostToDevice);
+        }
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dptr, ptr.data(), (size_t) G * 8, cudaMemcpyHostToDevice);
         cudaMemcpy(dstart, start.data(), (size_t) (G + 1) * 4, cudaMemcpyHostToDevice);
@@ -123,7 +137,7 @@ int main(int argc, char** argv) {
         K::quantize_q8_1_rows((const float*) dx, NTOK, H, dxq, s);
         auto run = [&](int m, int phase) {
             K::native_expert_set_mode(m, phase);
-            K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
+            K::native_expert_grouped(L, dptrs[rot_i++ % ROT], dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
         };
         std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
@@ -140,7 +154,24 @@ int main(int argc, char** argv) {
                 ++ndiff;
                 worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
             }
+        static const bool graph = std::getenv("BENCH_GRAPH") != nullptr;   // [claude] q4lat: the calls captured in one graph (the engine's launch cost)
         auto time = [&](int m, int phase) {
+            if (graph) {
+                cudaGraph_t gr; cudaGraphExec_t ge;
+                cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+                for (int i = 0; i < iters; ++i) run(m, phase);
+                cudaStreamEndCapture(s, &gr);
+                cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0);
+                cudaGraphLaunch(ge, s); cudaGraphLaunch(ge, s);
+                cudaEventRecord(e0, s);
+                cudaGraphLaunch(ge, s);
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
+                return 1e3 * ms / iters;
+            }
             for (int i = 0; i < 10; ++i) run(m, phase);
             cudaEventRecord(e0, s);
             for (int i = 0; i < iters; ++i) run(m, phase);
@@ -158,6 +189,8 @@ int main(int argc, char** argv) {
         uint64_t fnv = 1469598103934665603ull;   // FNV-1a of the output bytes: equal hashes across two builds = bitwise equal outputs
         for (size_t i = 0; i < got.size() * 4; ++i) fnv = (fnv ^ reinterpret_cast<const uint8_t*>(got.data())[i]) * 1099511628211ull;
         std::printf("hash %016llx\n", (unsigned long long) fnv);
+        if (const char* dp = std::getenv("BENCH_DUMP"))   // [claude] q4exp: the output floats, for a diff across builds
+            if (FILE* df = std::fopen(dp, "wb")) { std::fwrite(got.data(), 4, got.size(), df); std::fclose(df); }
         std::printf("layer %2d %-7s/%-6s G %d T %d | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s)"
                     " | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s) | %s\n",
                     l, ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, T,
@@ -169,7 +202,7 @@ int main(int argc, char** argv) {
             ++failures;
         }
         K::native_expert_set_mode(-1, 0);
-        cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
+        cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr); for (auto* d : dptrs) cudaFree(d);
         cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
     }
     std::printf("native_expert_bench: %d differing\n", failures);

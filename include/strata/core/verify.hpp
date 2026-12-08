@@ -24,6 +24,7 @@
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
+#include "strata/core/host_graph_launch.hpp"   // #12: the window launch off the serving thread
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -34,6 +35,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -62,6 +64,9 @@ struct AdaptGate {
 
 class NativeHead;
 class RemoteExpertOpt;
+#if __has_include("strata/core/geometry_selected.hpp")
+class OwnDispatch;   // [claude] q4aql: own_dispatch.hpp
+#endif
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -292,6 +297,14 @@ public:
     /// the picks are combined on the head card.  Call on both cards (the head card passes half = nullptr) before
     /// the first capture.  A sampled or penalized request gets the full logits again in finish_head.
     void set_tp_head_split(const NativeHead* half, int64_t row0) { tp_head_half_ = half; tp_head_row0_ = row0; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4tp2: the head split for greedy windows only - a window whose request samples or penalizes (finish_head's full-logits
+    /// case) runs graphs captured with the whole head on the head card.  Call on both cards after set_tp_head_split; run_tp picks the
+    /// set per window (tp_hs_mode) and keeps the other set aside (both sets are dropped wherever the window graphs are).
+    void tp_hs_init() { hs_avail_ = tp_head_half_ != nullptr || tp_head_row0_ > 0; hs_half_ = tp_head_half_; hs_row0_ = tp_head_row0_; hs_mode_ = true; }
+    bool tp_hs_wants_split() const;
+    void tp_hs_mode(bool split);
+#endif
     bool tp() const { return tp_; }
     int tp_rank() const { return tpl_.rank; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
@@ -335,6 +348,14 @@ public:
     int device() const { return device_; }
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
     bool capture_all(std::string& err);
+    /// [claude] planner9: capture ONE window size now, as its first use in run() does at the start of a conversation: the graph
+    /// variant chosen for position 0 (refresh_ar / refresh_long), the window, then the commit graph (review-fable-planner9 condition 3).
+    /// A no-op for what is captured already.  Never with a window in flight.
+    bool capture_window(int T, std::string& err) {
+        refresh_ar();
+        refresh_long(0);
+        return capture(T, err) && capture_commit(err);
+    }
     bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     /// Stage a window ahead of its launch (positions, and the PLE rows from `ple_prev` = the two tokens before the
     /// window as they WILL be, their pages prefetched).  A later `pl_launch` of the same window (T, pos0, tokens, and
@@ -367,12 +388,16 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
-    /// DFlash2 (before init): keep the completed outputs of these layers (zero-based; the mean of the hc streams) for every row of
-    /// each window in a device buffer, tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  Single-stage
-    /// verifiers only; STRATA_TAP_FILE (research dump) turns the same buffer on without this call.
-    void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    /// DFlash2 (before init): keep the tensor of these target layers for every row of each window in a device buffer,
+    /// tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  `block_input` (--draft-tap block-input, upstream
+    /// bd90b8c52): each id names the block input of the layer after it (after the hyper-connection mix and per-stream norm, before
+    /// attention: the RadixArk/Qwen4 tap) instead of the layer's own completed output (the default, the mean of the hc streams: the
+    /// incoai/Flash-Next tap).  Single-stage verifiers only; STRATA_TAP_FILE (research dump) turns the same buffer on without this
+    /// call.  See core/tap_plan.hpp for the mapping.
+    void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
+    bool tap_block_input() const { return tap_block_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -389,8 +414,13 @@ public:
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight).
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.
     void set_pre_launch(std::function<bool(cudaStream_t cs, std::string& err)> f) { pre_launch_ = std::move(f); }
-    /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
-    void set_pcie_off(bool off) { pcie_off_ = off; }
+    /// the pool plans no PCIe share (--pcie-frac 0): the window graphs leave that path out (no flag-B wait, no staging copy).
+    /// The choice is captured INTO the window graphs, so a change destroys the ones already captured (drop_window_graphs)
+    /// and each shape captures again at its next window.  A request can set its own share (the `pcie_frac` tuning key,
+    /// #23), so serve calls this again per request; the value only changes when that share crosses 0.  False (with the
+    /// message in `err`, when given) while a window is in flight: the old graphs stay and so does the old choice.
+    bool set_pcie_off(bool off, std::string* err = nullptr);
+    bool pcie_off() const { return pcie_off_; }
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp
     /// each step's GPU work (the plan's arrival, the PCIe part's start, the wait for the CPU's rows; GPU clock), the host
@@ -491,6 +521,10 @@ private:
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
     bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits.
+    /// #23: destroy every captured window graph (the per-T windows, all variants, and the batch layouts' window and commit
+    /// pairs, which eviction keeps together; `commit_exec_` stays - it does not read pcie_off_).  Each is captured again at
+    /// its next use.  Refuses while a window is prelaunched or in flight.  `dropped`: how many graphs were destroyed.
+    bool drop_window_graphs(int& dropped, std::string& err);
     bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key, const char* what,
                               std::string& err);
     void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_
@@ -532,6 +566,22 @@ private:
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
+    /// #12: the window graph's launcher (launch_window): inline, or on its persistent worker when the launch may block
+    /// (HIP, a graph that may not fit the hardware queue).  While a threaded launch is pending the stream cs_ is
+    /// locked by the runtime, so the serving code polls with window_query() and joins (window_launched) before it
+    /// syncs or enqueues on cs_.  Null until the first launch.
+    std::unique_ptr<GraphLauncher> launcher_;
+    std::map<cudaGraphExec_t, size_t> graph_nodes_;   ///< #12: each instantiated graph's node count (launch_threaded)
+#if __has_include("strata/core/geometry_selected.hpp")
+    OwnDispatch* od_ = nullptr;   ///< [claude] q4aql: the window's own-packet dispatch (own_dispatch.hpp); null until used, ~Verifier deletes it
+#endif
+    bool launch_pending() const { return launcher_ != nullptr && launcher_->pending(); }
+    cudaError_t launch_window(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr);
+    cudaError_t window_query();
+    cudaError_t window_launched();
+    cudaError_t window_sync();                       ///< window_launched, then cudaStreamSynchronize(cs_)
+    cudaError_t stream_op(std::function<cudaError_t()> fn);   ///< a cs_ operation behind a pending launch (its thread)
+    cudaError_t commit_launch(cudaGraphExec_t graph);         ///< stream_op(the commit graph)
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every
     /// expert of the stage is in VRAM.  A prompt loan, a VRAM shrink or an adaptive swap marks some -1 for a while:
@@ -647,8 +697,9 @@ private:
     // (the residual with its pending FFN write applied, the mean of the hc streams) per row; run() appends
     // (pos, token, taps) records to the file.
     bool tap_on_ = false;
+    bool tap_block_ = false;                      ///< set_taps(..., block_input): the next layer's input (core/tap_plan.hpp), not the layer output
     std::vector<int> tap_req_;                    ///< set_taps
-    std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based, completed outputs)
+    std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based; completed outputs, or block inputs of that layer)
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
     float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
@@ -697,6 +748,12 @@ private:
     float* peer_rows_ = nullptr;
     int32_t* h_peer_kind_ = nullptr; int32_t* m_peer_kind_ = nullptr;
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
+    // STRATA_TEST_L3_PF (opt-in): the next layer's predicted non-resident experts - its router logits, the predicted
+    // ids and their per-token ready flags (host-mapped).  Recorded inline right after each layer's doorbell; the CPU
+    // dispatch of that layer reads them after its own experts.  Unset: never allocated.
+    float* pf_log_ = nullptr;
+    int32_t* h_pf_ = nullptr; int32_t* m_pf_ = nullptr;     // [n_layers][max_t_][kRouteProbeP]
+    int32_t* h_pfr_ = nullptr; int32_t* m_pfr_ = nullptr;   // [n_layers][max_t_] ready flags
 
     // device
     void* arena_ = nullptr;
@@ -708,6 +765,14 @@ private:
     unsigned* mk_counters_ = nullptr;
     const NativeHead* tp_head_half_ = nullptr;   // set_tp_head_split
     int64_t tp_head_row0_ = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool hs_avail_ = false, hs_mode_ = true;      // [claude] q4tp2: tp_hs_init / tp_hs_mode
+    const NativeHead* hs_half_ = nullptr;
+    int64_t hs_row0_ = 0;
+    cudaGraphExec_t hs_alt_[4][9] = {};           // the other head mode's exec_, exec_nr_, exec_l_, exec_nr_l_
+    bool hs_alt_lau_[4][9] = {};
+    void hs_drop_alt();
+#endif
     float *hv_own_ = nullptr, *hv_peer_ = nullptr;   // the split head's picks (T x 4 floats each)
     int32_t *h_hchk_ = nullptr, *m_hchk_ = nullptr;   // STRATA_TP_HEAD_CHECK: the full-vocabulary pick beside the split one (mapped)
     long long hchk_rows_ = 0, hchk_bad_ = 0;                         // STRATA_MEGAKERNEL: the persistent kernel's phase counters

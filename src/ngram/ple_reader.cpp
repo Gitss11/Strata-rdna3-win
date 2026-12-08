@@ -338,6 +338,9 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(__linux__)
+    impl_->file.use_uring(true);   // [claude] q4pf5: the table's random reads at the reader's full depth (DirectFile::use_uring)
+#endif
     if (!impl_->file.open(path, err)) return false;
     impl_->row_bytes = row_bytes;
     if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
@@ -421,6 +424,80 @@ uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4pf5: a prompt's batch (a TP path's half of a 16K chunk is ~130K rows) is handed to the worker in slices of
+    // kSlice rows, the lock taken per slice: building all its jobs under the lock first (a page map, a sort, a vector per
+    // job) held the worker - and the other TP path's issue - off for 22-94 ms before the first read went out.  The same
+    // dedup inside the ticket (one page map for all slices) and the same row cache; the reads go out in row order (the
+    // rows are hashes: offset order bought nothing).  Small batches (decode windows) take the path below unchanged.
+    constexpr size_t kSlice = 2048;
+    if (m.threaded && n > kSlice) {
+        uint32_t id;
+        TicketState* ts;
+        bool rearm;
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            id = m.next_ticket++;
+            if (m.next_ticket == 0) m.next_ticket = 1;
+            const double now = now_us();
+            rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
+            m.last_issue_us = now;
+            ts = &m.tickets[id];
+            ts->pending = 1;   // held until the last slice is queued (a slice's reads may all finish before the next)
+        }
+        const uint32_t rb = m.row_bytes;
+        std::unordered_map<uint64_t, std::pair<size_t, size_t>> by_page;   // page -> (slice serial, index in that slice's jobs)
+        by_page.reserve(n);
+        std::vector<Job> jobs;
+        size_t serial = 0;
+        for (size_t s0 = 0; s0 < n; s0 += kSlice, ++serial) {
+            const size_t s1 = std::min(n, s0 + kSlice);
+            jobs.clear();
+            std::lock_guard<std::mutex> lk(m.mu);
+            for (size_t i = s0; i < s1; ++i) {
+                uint8_t* dst = out_raw + i * rb;
+                ++m.stats.requests;
+                if (rows[i] >= m.n_rows) { std::memset(dst, 0, rb); continue; }
+                if (const uint8_t* hit = m.cache.find(rows[i])) {
+                    std::memcpy(dst, hit, rb);
+                    ++m.stats.cache_hits;
+                    continue;
+                }
+                const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+                const uint64_t first = at / PAGE * PAGE;
+                const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
+                auto f = by_page.find(first);
+                if (f != by_page.end() && f->second.first == serial) {   // a page of this slice: one read
+                    Job& j = jobs[f->second.second];
+                    j.length = std::max(j.length, length);
+                    j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
+                    ++m.stats.dedup_rows;
+                    continue;
+                }
+                if (f != by_page.end()) {
+                    // a page an earlier slice reads: when it already landed its rows are in the cache (the hit above);
+                    // still in flight: read it again (rare - the same n-gram twice in a prompt, slices apart)
+                    f->second = {serial, jobs.size()};
+                } else {
+                    by_page.emplace(first, std::make_pair(serial, jobs.size()));
+                }
+                Job j;
+                j.offset = first;
+                j.length = length;
+                j.ticket = id;
+                j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
+                jobs.push_back(std::move(j));
+            }
+            ts->pending += (uint32_t) jobs.size();
+            if (s1 == n) --ts->pending;   // the hold
+            for (Job& j : jobs) m.queue.push_back(std::move(j));
+            m.cv_work.notify_one();
+            m.file.wake();
+        }
+        if (rearm) m.cv_work.notify_one();
+        return Ticket{id};
+    }
+#endif
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.threaded) lk.lock();
     const uint32_t id = m.next_ticket++;
@@ -544,5 +621,77 @@ void PleReader::reset_stats() {
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+
+// [claude] q4r1: the row cache image (probe_restore.hpp: the planner's start reads leave no PLE rows behind)
+namespace {
+struct CacheHead { uint64_t sets; uint32_t rb; uint32_t ways; uint64_t used; };
+}  // namespace
+// no read queued or in flight (the caller holds `lk` when the I/O thread runs): a completion inserts rows
+// (a generic lambda: Impl is private to PleReader, only its members name it)
+const auto ple_cache_idle = [](auto& m, std::unique_lock<std::mutex>& lk, std::string* why) -> bool {
+    if (m.threaded)
+        m.cv_done.wait_for(lk, std::chrono::seconds(5), [&] { return m.queue.empty() && !m.busy(); });
+    if (m.queue.empty() && !m.busy()) return true;
+    if (why) *why = "a PLE read is still in flight";
+    return false;
+};
+bool PleReader::cache_save(std::vector<uint8_t>& image, std::string* why) const {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    if (!ple_cache_idle(m, lk, why)) return false;
+    const RowCache& c = m.cache;
+    const CacheHead h{c.sets, c.rb, WAYS, c.used};
+    const size_t nk = c.keys.size() * sizeof(uint32_t);
+    image.resize(sizeof h + nk + c.next.size() + c.data.size());
+    uint8_t* p = image.data();
+    std::memcpy(p, &h, sizeof h);
+    p += sizeof h;
+    if (nk) std::memcpy(p, c.keys.data(), nk);
+    p += nk;
+    if (!c.next.empty()) std::memcpy(p, c.next.data(), c.next.size());
+    p += c.next.size();
+    if (!c.data.empty()) std::memcpy(p, c.data.data(), c.data.size());
+    return true;
+}
+bool PleReader::cache_load(const std::vector<uint8_t>& image, std::string* why) {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    if (!ple_cache_idle(m, lk, why)) return false;
+    RowCache& c = m.cache;
+    CacheHead h{};
+    if (image.size() < sizeof h) { if (why) *why = "image too short"; return false; }
+    std::memcpy(&h, image.data(), sizeof h);
+    const size_t nk = c.keys.size() * sizeof(uint32_t);
+    if (h.sets != c.sets || h.rb != c.rb || h.ways != WAYS || image.size() != sizeof h + nk + c.next.size() + c.data.size()) {
+        if (why) *why = "image of another geometry";
+        return false;
+    }
+    const uint8_t* p = image.data() + sizeof h;
+    if (nk) std::memcpy(c.keys.data(), p, nk);
+    p += nk;
+    if (!c.next.empty()) std::memcpy(c.next.data(), p, c.next.size());
+    p += c.next.size();
+    if (!c.data.empty()) std::memcpy(c.data.data(), p, c.data.size());
+    c.used = h.used;
+    return true;
+}
+uint64_t PleReader::cache_hash() const {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    const RowCache& c = m.cache;
+    uint64_t x = 0xcbf29ce484222325ull;
+    auto put = [&x](const void* q, size_t n) {
+        const unsigned char* b = static_cast<const unsigned char*>(q);
+        for (size_t i = 0; i < n; ++i) { x ^= (uint64_t) b[i]; x *= 0x100000001b3ull; }
+    };
+    put(&c.sets, sizeof c.sets);
+    put(&c.used, sizeof c.used);
+    if (!c.keys.empty()) put(c.keys.data(), c.keys.size() * sizeof(uint32_t));
+    if (!c.next.empty()) put(c.next.data(), c.next.size());
+    return x;
+}
 
 }  // namespace strata::ngram

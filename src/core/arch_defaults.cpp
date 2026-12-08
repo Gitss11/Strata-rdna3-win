@@ -2,6 +2,7 @@
 #include "strata/core/arch_defaults.hpp"
 
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/program/segment_plan.hpp"   // kDpMinLast: STRATA_REFILL_HEAD_TP_MIN = 2 * kDpMinLast + 1
 
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +83,10 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
         {"STRATA_TOPK_SPLIT_MIN", "98304"}, {"STRATA_VERIFY_QDEDUP", "1"}, {"STRATA_WAIT_FUSE", "1"},
     };
     if (tensor_parallel && n_devices >= 2) {   // tier B: the TP pair
+        // [claude] derive-20261129 G1 (results/derive-20261129/build/notes.md): STRATA_REFILL_HEAD_TP_MIN is the first length
+        // above DP's two-chunk floor (2 * kDpMinLast = 8448), not a hand number; the value stays 8449.
+        static_assert(2 * strata::program::segment_plan::kDpMinLast + 1 == 8449, "REFILL_HEAD_TP_MIN moved: re-gate it");
+        static const std::string head_tp_min = std::to_string(2 * strata::program::segment_plan::kDpMinLast + 1);
         const std::vector<std::pair<std::string, std::string>> b = {
             {"STRATA_CKPT_POOL", "1"}, {"STRATA_CKPT_THREADS", "1"}, {"STRATA_DP_PREFILL", "1"}, {"STRATA_MEGAKERNEL", "1"},
             {"STRATA_MTP_DRAFT_ALL", "1"}, {"STRATA_MTP_GR_R8", "1"}, {"STRATA_MTP_MULTICOPY", "1"}, {"STRATA_MTP_QFUSE", "1"},
@@ -90,19 +95,59 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
             {"STRATA_PREFILL_STREAM_MIN", "480"}, {"STRATA_FUSED_ROUTED", "1"}, {"STRATA_FUSED_CPU_FRAC", "0.6"},
             {"STRATA_REFILL_OVERLAP", "1"}, {"STRATA_REFILL_SDMA", "1"}, {"STRATA_REFILL_EARLY_TP", "1"},
             {"STRATA_REFILL_JOIN", "landed"}, {"STRATA_REFILL_JOIN_NOW", "1"}, {"STRATA_REFILL_TRANCHE_SLOTS", "128"},
-            {"STRATA_REFILL_HEAD_TP_MIN", "8449"}, {"STRATA_TP_ALIAS_MAP", "rows"}, {"STRATA_TP_BACK_SKIP", "1"},
+            {"STRATA_REFILL_HEAD_TP_MIN", head_tp_min}, {"STRATA_TP_ALIAS_MAP", "rows"}, {"STRATA_TP_BACK_SKIP", "1"},
             {"STRATA_TP_PRECOPY", "1"}, {"STRATA_TP_MOVE_NOPOOL", "1"}, {"STRATA_TP_NOMEMSET", "1"}, {"STRATA_TP_PREFILL", "1"},
             {"STRATA_TP_PREFILL_OWNROWS", "1"}, {"STRATA_TP_SHARE_DP", "1"},
+            // [claude] derive-20261129 G1: what every two-card layer entry set by hand.  PF_FUSED_KQ=1: the fused prompt
+            // experts take the K-quant / Q8_0 / Q5_1 layers too (moe_fused_iq.cu kq_on); a pack without such an expert layer
+            // (IQ3_S: gate/up 18 / 21 / 22 / 23, down 20 / 42) reads the same kernels either way.  PREFILL_CPU_SHARE=auto: the
+            // measured share (prefill.cpp cpu_share_explicit); an explicit value (Q4's 0.6, 0 = off) is kept as for every switch.
+            {"STRATA_PF_FUSED_KQ", "1"}, {"STRATA_PREFILL_CPU_SHARE", "auto"},
         };
         t.insert(t.end(), b.begin(), b.end());
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] tpmin-20261208 (localLLM results/qwen4-social-20261208/tpmin): a selected geometry (q4_lite) reads prompts of
+        // 2,048 tokens and more tensor parallel.  TP_PREFILL_MIN is compared with the batched part, and the part ends where the
+        // prompt's last <= 64 tokens (--short-read) go to the windows: a 4,096-token prompt is a 4,091-token part, so the
+        // default 4096 sent it down the layer-split pipe.  2048 - 64 = 1984 takes every prompt of 2,048+ tokens.  Measured on
+        // the 7900 XTX pair (Qwen4 UD-Q4_K_M, 3 trials): 2,048 tokens 6,500 -> 7,700 tok/s (time to first token 0.32 -> 0.27 s),
+        // 4,096 7,230 -> 9,850 (0.57 -> 0.42 s); 1,024 stays on the pipe (TP is no faster there by the 2K / 4K line).
+        t.push_back({"STRATA_TP_PREFILL_MIN", "1984"});
+#endif
     } else if (!tensor_parallel && n_devices == 1) {   // tier C: one card
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4work-20261207: a selected geometry (q4_lite: every expert in the card's cache, only the prompt's loan
+        // streams) streams EVERY prompt chunk (STRATA_PREFILL_STREAM_MIN=1) and has no CPU share.  The share's staged
+        // chunks (below 3072 tokens: host grouping + dequant + CPU rows) cost 2-2.4x the streamed read at every length
+        // measured on a 7900 XTX (383 tokens 265 -> 112 ms, 815 340 -> 162, 1,471 455 -> 233, 2,689 662 -> 379), and with
+        // nothing staged STRATA_PREFILL_EQUAL also evens out a short last chunk (17,701 = 8192 + 8192 + 1317 -> 3 x ~5.9K:
+        // 2,748 -> 2,470 ms; 10,561 1,697 -> 1,409; 35,517 5,212 -> 4,900).
+        const std::vector<std::pair<std::string, std::string>> c = {
+            {"STRATA_ADAPT_OVERLAP", "1"}, {"STRATA_PREFILL_STREAM_MIN", "1"}, {"STRATA_PREFILL_EQUAL", "1"},
+        };
+#else
         const std::vector<std::pair<std::string, std::string>> c = {
             {"STRATA_ADAPT_OVERLAP", "1"}, {"STRATA_PREFILL_CPU_SHARE", "0.6"}, {"STRATA_PREFILL_EQUAL", "1"},
         };
+#endif
         t.insert(t.end(), c.begin(), c.end());
     }
     return t;
 }
+
+// [claude] mmqrule-20261201 (rule-MMQ sec. 7): the same gates as gfx1100_default_env's tier B, for a default that needs the pack
+// (the MMQ tile cap: decided after the pack is read, see generate.cpp); a bare tier-B entry would cap the K-quant packs too.
+bool gfx1100_tp_pair_tier(const char* gcn_arch, int n_devices, bool tensor_parallel) {
+    if (gcn_arch == nullptr || n_devices < 2 || !tensor_parallel || !strata::kernels::gfx_arch_is(gcn_arch, "gfx1100")) return false;
+    const char* off = std::getenv("STRATA_GFX1100_DEFAULTS");
+    return !(off != nullptr && off[0] == '0');
+}
+
+namespace {
+bool g_tp_pair_applied = false;
+}
+
+bool gfx1100_tp_pair_applied() { return g_tp_pair_applied; }
 
 bool igpu_prompt_defaults_arch(const char* gcn_arch) {
     return strata::kernels::gfx_arch_is(gcn_arch, "gfx1103") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1150") ||
@@ -162,6 +207,7 @@ static void set_default(const std::pair<std::string, std::string>& kv) {
 std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated, int n_devices, bool tensor_parallel) {
     std::vector<std::string> set;
     std::vector<std::string> g;   // (the gfx1100 table: its own line, joined to the list at the end)
+    g_tp_pair_applied = gfx1100_tp_pair_tier(integrated ? nullptr : gcn_arch, n_devices, tensor_parallel);
     {
         for (const auto& kv : gfx1100_default_env(integrated ? nullptr : gcn_arch, n_devices, tensor_parallel)) {
             if (std::getenv(kv.first.c_str()) != nullptr) continue;

@@ -14,6 +14,10 @@
 // The ring holds only COMMITTED rows (an accepted window row's taps arrive after the verify window), and the block's keys stay outside
 // it, so a rejected draft leaves nothing to roll back.  One CUDA graph per context-row count n = 1..8 holds the context update and the
 // block; the host stages the positions and the anchor and waits for the 7 drafts.
+//
+// [claude] df2q4: the same drafter also runs RadixArk/Qwen4-35B-A3B-Dflash2 (hidden 2048, 16 heads over 2 K/V heads, inter 6144, the same 5
+// layers / conv / selector; taps of layers 19, 23, 27, 31, 35 read as block inputs, --draft-tap block-input).  load() accepts exactly these
+// two shapes, and the pack's hidden must be the compiled target's n_embd (kCompiledGeometry), so the Qwen4 pack loads in the q4_lite build only.
 #pragma once
 
 #include "strata/core/session.hpp"
@@ -25,6 +29,10 @@
 #include <initializer_list>
 #include <string>
 #include <vector>
+
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/dflash2.hpp"   // [claude] q4dfuse: Df2Mat
+#endif
 
 namespace strata::core {
 
@@ -50,7 +58,24 @@ public:
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
     /// A new request: the ring is empty again.
-    void reset() { have_ctx_ = 0; }
+    void reset() { have_ctx_ = 0; floor_ = 0; ring_pos_.assign((size_t) kRing, -1); seq_.clear(); }
+
+    /// [claude] df2q4 serve: the token sequence the ring was built from and the position each ring slot holds (host-side), so a later
+    /// request that reuses a prefix of the session (the live conversation, a checkpoint, a parked conversation) can tell which ring rows
+    /// still belong to it.  Call after every context row the ring took: n tokens at positions pos0 ... (those whose taps were written).
+    void note_rows(const int32_t* tok, int64_t n, int64_t pos0);
+    void note_rows(const int64_t* tok, int64_t n, int64_t pos0);
+    /// A serve request whose session already holds positions [0, resume) of `ids` (those rows are not read again): keeps the ring rows
+    /// of the longest prefix the ring's own sequence shares with `ids` (a row's taps depend on every token before it), drops the rest,
+    /// and returns the first position of the unbroken run of kept rows that ends at resume - 1 (0: the whole window is there).  Ring rows below that position are never attended to: until the window has moved past it, a round
+    /// runs without its graph with a window that starts there (draft()).  resume == 0: a fresh start.
+    int64_t begin_request(const int64_t* ids, int64_t n_ids, int64_t resume);
+    int64_t floor() const { return floor_; }
+    int device() const { return device_; }
+    /// [claude] df2q4 TP: requests whose first round found prompt rows of its window without taps (a prompt path that did not tap
+    /// them): the floor went above them, as for a restored prefix
+    int64_t missing_floors = 0;
+    int64_t eager_rounds = 0;   ///< rounds run without their graph because the ring's valid rows started above the window's start
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
@@ -61,6 +86,21 @@ public:
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4tp2 (selected-geometry builds, tensor parallel): the draft head's rows [row0, R) run on the other card `dev` while
+    /// this card runs [0, row0): this card sends the head's q8_1 rows over mapped host memory, each card takes the top-16 partials of
+    /// its blocks, and this card merges them (df2_topk_part_range / df2_topk_merge2: the picks df2_topk gives over the R rows).
+    /// Two row counts R: set 0 the round's usual head (draft_head_rows(0): the prefix, or the whole head with no prefix), set 1 the
+    /// whole head of the prefix's whole-head rounds (draft_head_rows(1), 0 without a prefix).  For set i the other card holds rows
+    /// [row0[i], R_i) at w[i] (a NativeHead's load_rows, type `type`); row0[i] = draft_head_row0(i), the middle top-k block edge.
+    /// Needs the head read in place (no gathered draft vocabulary); false (and `err`) otherwise, the drafter then runs as before.
+    /// Call after prepare(); the round graphs are captured again.
+    bool set_head_peer(int dev, int type, const void* const w[2], std::string& err);
+    int64_t draft_head_rows(int set) const { return set == 0 ? n_dvocab_ : n_full_; }
+    static int64_t draft_head_row0(int64_t rows) { return rows <= 0 ? 0 : (rows + kDf2HeadBlocks - 1) / kDf2HeadBlocks * (kDf2HeadBlocks / 2); }
+    static constexpr int kDf2HeadBlocks = 64;   ///< df2_topk's blocks a row (kDf2TopBlocks)
+    bool head_peer_on() const { return hs_on_; }
+#endif
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
@@ -96,6 +136,12 @@ private:
     uint8_t* blob_ = nullptr;
     uint64_t vram_ = 0;
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int round_window_ = 2048;       ///< the attention window of the round being recorded (window_; less only in a round below floor_)
+    bool check_ring_ = false;       ///< begin_request: the first round checks that every row of its window was written
+    int64_t floor_ = 0;             ///< begin_request: ring rows below this position do not belong to the session (0: none)
+    std::vector<int64_t> ring_pos_; ///< per ring slot: the position whose row it holds (-1: none known)
+    std::vector<int64_t> seq_;      ///< the tokens of the session the ring rows belong to (position = index)
+    int dyn_stride_ = 640;          ///< a block row's dynamic conv kernels: [prepare, finish] x 2 taps x (N_ / group_) groups (640 Flash-Next, 512 Qwen4)
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
@@ -132,10 +178,55 @@ private:
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4lat: the prefix draft head (bind): the round reads the head's first n_dvocab_ rows unless a token at or past them
+    // is in the last kHighWindow positions of the session, when it reads all n_full_ rows (exec_full_, the same round's graphs)
+    static constexpr int64_t kHighWindow = 512;
+    static constexpr int32_t kSpecialFrom = 248044;   ///< Qwen4's control / added tokens (token_type != 1): the chat template's, not text
+    bool high(int64_t tok) const { return tok >= n_dvocab_ && tok < kSpecialFrom; }
+    int64_t n_full_ = 0;            ///< the whole head's rows when the prefix is in use (0: no prefix)
+    int64_t last_high_ = -1;        ///< the last session position whose token is >= n_dvocab_
+    bool use_full_ = false;         ///< recording / running the whole-head round
+    cudaGraphExec_t exec_full_[kRows + 1] = {};
+public:
+    int64_t full_rounds = 0;        ///< rounds that read the whole head
+private:
+#endif
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
     bool timing_ = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4tp2: the draft head split (set_head_peer)
+    bool hs_on_ = false;
+    int hs_dev_ = -1;
+    int hs_split_[2] = {};                  ///< per set (0: the round's usual head, 1: the prefix's whole-head rounds): the split block
+    int64_t hs_row0_[2] = {};
+    const void* hs_w_[2] = {};
+    int hs_type_ = -1;
+    int hs_set() const { return use_full_ && n_full_ > 0 ? 1 : 0; }
+    int64_t hs_rows(int f) const { return f == 1 ? n_full_ : n_dvocab_; }
+    cudaStream_t hs_cs_ = nullptr;          ///< the other card's stream
+    cudaGraphExec_t hs_exec_[2] = {};       ///< the other card's part of a round, per set: wait, copy the q8_1 rows, its rows of the head, its partials, publish
+    class OwnDispatch* od_ = nullptr;      ///< [claude] q4aql: own-packet dispatch of the round graphs (own_dispatch.hpp); ~Dflash2Drafter deletes it
+    uint8_t* hs_xq0_ = nullptr;             ///< (other card) the head's q8_1 rows
+    float* hs_logits0_ = nullptr;           ///< (other card) [kDrafts][R - row0], the larger set's
+    uint32_t* hs_scr0_ = nullptr;           ///< (other card) its partials, df2_topk's scratch layout
+    uint32_t* hs_cnt0_ = nullptr;           ///< (other card) handoff_publish's block counter
+    uint32_t* hs_cnt1_ = nullptr;           ///< (this card) the same
+    uint8_t *hs_hd1_ = nullptr, *hs_hd0_ = nullptr;   ///< hs_host_'s device addresses on this card and on the other
+    uint8_t* hs_host_ = nullptr;            ///< mapped, portable: [0] q8_1 flag, [1] partials flag, [2] this card's wait error, [3] the other's; +64 the q8_1 rows; then the partials
+    size_t hs_xq_bytes_ = 0;
+    void hs_record_peer(cudaStream_t cs, int f);
+    void hs_free();
+    // [claude] q4dfuse: the fused GEMM + elementwise launches (kernels/dflash2.hpp df2_gemm_*; STRATA_DF2_FUSE=0 turns them off)
+    bool fused_ = false;
+    int fmask_ = 0;
+    kernels::Df2Mat mat(const std::string& name, float* out) const;
+    uint8_t* xqp2_ = nullptr;               ///< the second planar activation buffer (a fused launch reads one and writes the other)
+    float* xdp2_ = nullptr;
+    uint32_t* fcnt_ = nullptr;              ///< the fused launches' unit counters: [0, 256) the block's, [256, 512) the context's
+#endif
 };
 
 }  // namespace strata::core

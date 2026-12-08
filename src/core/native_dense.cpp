@@ -1,3 +1,4 @@
+#include "strata/core/geometry.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include <cstdlib>
@@ -456,7 +457,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     hc_q8_bytes += bytes;
                 }
             {   // STRATA_GR_RDNA_Q8=1: int8 + fp16-scale copies of the hyper-connection down/up projections (rdna_gr.cu)
-                static const bool r8 = [] { const char* v = std::getenv("STRATA_GR_RDNA_Q8"); return v && v[0] == '1'; }();
+                static const bool r8 = [] { const char* v = std::getenv("STRATA_GR_RDNA_Q8"); return v && v[0] == '1'; }();   // [claude] q4gr: shape-derived rdna_gr, no shape gate
                 if (r8)
                     for (const auto& tensor : gguf.tensors()) {
                         // Q8_0 and BF16 as stored; any other format ggml can dequantize (the Huihui packs' IQ3_S / IQ4_NL

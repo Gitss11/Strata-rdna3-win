@@ -67,8 +67,32 @@ struct ModelGeometry {
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
-/// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
-inline constexpr ModelGeometry kCompiledGeometry{};
+}  // namespace strata::core
+
+// The shape the kernels are compiled for: `kCompiledGeometry`, defined by the geometry header chosen at configure
+// time (`-DSTRATA_GEOMETRY=<name>` selects include/strata/core/geometries/<name>.hpp, `-DSTRATA_GEOMETRY_FILE=<path>`
+// takes any header; cmake/strata_geometry.cmake writes geometry_selected.hpp into the build tree for either).  With
+// neither option the build uses Flash-Next's header and adds no compile flag.  A kernel that fixes a dimension at
+// compile time asserts it against `kCompiledGeometry`; geometry_checks.hpp holds the constraints every shape must meet.
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/geometry_selected.hpp"
+#else
+#include "strata/core/geometries/flash_next.hpp"
+#endif
+#include "strata/core/geometry_checks.hpp"
+
+namespace strata::core {
+
+/// [claude] q4port: true when the build is compiled for Flash-Next's shape (the default).  Strata-rdna3's own paths that were
+/// written for that shape only (rdna_gr, the fused IQ prompt experts, the Q8 hc read) check it and stay off for any other shape
+/// (tpq4-20261206: the two-card tensor-parallel layout and the GDN column interleave are derived from the shape and no longer check it).
+inline constexpr bool kFlashNextShape = [] {
+    constexpr ModelGeometry f{};
+    constexpr const ModelGeometry& g = kCompiledGeometry;
+    return g.n_embd == f.n_embd && g.n_layers == f.n_layers && g.n_head == f.n_head && g.n_head_kv == f.n_head_kv &&
+           g.ssm_v_heads == f.ssm_v_heads && g.ssm_k_heads == f.ssm_k_heads && g.hc_lr == f.hc_lr && g.n_expert == f.n_expert &&
+           g.n_expert_used == f.n_expert_used && g.n_ff == f.n_ff && g.n_mtp_layers == f.n_mtp_layers;
+}();
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.

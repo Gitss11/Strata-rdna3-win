@@ -4,6 +4,8 @@
 //         group 0, writes the slice's sum of squares;  w_down . xn = sum_c rs[c] * partial[c]  (rs is per stream).
 //   up:   every block folds the 8 partials into lo (and block 0 into inject_out / rs) in its prologue, then four lanes
 //         per w_up row, two xor steps per token.  No counters, no inter-block order: safe on any stream.
+#include "strata/core/geometry.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -20,12 +22,28 @@
 #endif
 namespace strata::kernels {
 namespace {
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, PR = LR + HC;   // partial rows: 320 down + 4 inject
-constexpr int H = N / 2;                  // half-stream slice, 1280
+// [claude] q4gr-20261206: the widths come from the compiled geometry (Flash-Next: N 2560, HC 4, LR 320; q4_lite: N 2048,
+// HC 4, LR 256); every tiling assumption below is a static_assert, so a shape the kernels cannot serve fails the build
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc, D = N * HC;
+constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr, PR = LR + HC;   // partial rows: LR down + HC inject (320 + 4)
+constexpr int H = N / 2;                  // half-stream slice (1280; q4_lite 1024)
 constexpr int TH = 256, WV = TH / 32;     // threads, waves (wave32)
-constexpr int HQ = H / 8 / 32;            // uint4 per lane per row slice: 5
+constexpr int HQ = H / 8 / 32;            // uint4 per lane per row slice (5; q4_lite 4)
 constexpr int UC = 16;                    // up: columns per block (x 4 streams = 64 rows = 256 quarter-rows)
-constexpr int UB = N / UC;                // 160 blocks
+constexpr int UB = N / UC;                // up blocks (160; q4_lite 128)
+constexpr int UQ = LR / 32;               // up: uint4 (8 values) per lane of a w_up row, four lanes a row (10; q4_lite 8)
+constexpr int NBX = LR / (2 * WV) + 1;    // the RW 2 down grid's x extent with the inject group (21; q4_lite 17)
+static_assert(N % 2 == 0 && H % (8 * 32) == 0, "rdna_gr down: a half-stream slice is whole uint4 chunks for every lane");
+static_assert((H / 4) % 32 == 0, "rdna_gr down: the staging loop's token index must be wave-uniform (H / 4 a multiple of 32)");
+static_assert(H % 32 == 0 && D % 32 == 0 && LR % 32 == 0, "rdna_gr: int8 scales are per 32 values");
+static_assert(HC * UC * 4 == TH, "rdna_gr up: four lanes per row, HC * UC rows per block");
+static_assert(N % UC == 0 && 32 % UC == 0 && 32 / UC == 2, "rdna_gr up: two blocks per q8_1 group (q8_tail)");
+static_assert(LR % (2 * WV) == 0, "rdna_gr down: whole row groups, the inject rows in group LR / (RW * WV)");
+static_assert(LR % 4 == 0 && (LR / 4) % 8 == 0, "rdna_gr up: A8 quantizes lo in aligned 8-lane groups of float4");
+static_assert(UB <= NBX * 2 * HC, "rdna_gr_fused: the up pass's blocks are a subset of the down grid");
+static_assert(HC <= 2 * WV && (PR - LR) == HC, "rdna_gr: the inject rows");
+static_assert(kFusedGrMaxT * HC <= TH && kFusedGrMaxT * UC <= TH, "rdna_gr up: per-token lanes");
+static_assert((size_t) kFusedGrMaxT * 2 * HC * PR + (size_t) kFusedGrMaxT * 2 * HC <= 22000, "rdna_gr: STRATA_GR_INJ_CHECK's second buffer");
 
 unsigned* g_gr_bar[64] = {};   // STRATA_GR_FUSED: per device {arrived, generation}, zeroed at load (rdna_r8_scratch_init)
 struct RdnaGr { FusedGrArgs a[kFusedGrMaxT]; float* part; float* ss; unsigned* bar = nullptr; };   // bar: STRATA_GR_FUSED grid barrier   // part [T][2*HC][PR], ss [T][2*HC]
@@ -56,7 +74,7 @@ __device__ __forceinline__ float dot8(const uint4 w, const float4 x0, const floa
 }
 
 template <int T, int RW>
-__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_down(RdnaGr m) {
+__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_down(RdnaGr m) { STRATA_KACQ();
     __shared__ __align__(16) float xs[T][H];
     __shared__ float sq[WV][T];
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
@@ -428,9 +446,131 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
     }
 }
 
+// [#20, superbaenawa b26c295d5] T2-T5 only: the sums of squares by row group k (token k), the staging loop's token
+// index wave-uniform, the gate weight once per block.  Same bits as down_a8_body.  T1 and T6+ keep down_a8_body: at T6+
+// the up pass's VGPRs rise (116 -> 130, 12 -> 10 waves/SIMD), which cuts the grid barrier's co-residency margin.
+template <int T, int RW, bool INJ = true>
+__device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, const int by) {
+    // !INJ (STRATA_GR_INJ_UP): the 4 BF16 inject rows are rdna_gr_up's extra blocks - no float copy of the rows here
+    __shared__ __align__(16) float xs[INJ ? T : 1][INJ ? H : 4];   // float rows, for the BF16 inject rows
+    __shared__ __align__(16) uint32_t xq[T][H / 4];       // int8 rows
+    __shared__ float xd[T][H / 32];
+    __shared__ float sq[WV][T];
+    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    const int rg = bx, slice = by, c = slice >> 1, h = slice & 1;
+    if constexpr (!INJ) {
+        if (rg == LR / (RW * WV)) { if (m.a[0].w_inject != nullptr) inject_slice<T>(m, slice); return; }
+    }
+    const int8_t* qd = m.a[0].r8_down;
+    const uint16_t* sd = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qd) + r8_soff((size_t) LR * D));
+    uint2 wq[RW][HQ];
+    float wd[RW][HQ];
+    uint4 wb[RW][HQ];
+    bool act[RW], inj[RW];
+    bool any_inj = false;
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const int row = (rg * WV + wv) * RW + r;
+        inj[r] = INJ && row >= LR;
+        act[r] = row < LR || (INJ && row < PR && m.a[0].w_inject != nullptr);
+        any_inj |= inj[r] && act[r];
+        if (!act[r]) continue;
+        if (!inj[r]) {
+            const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + c * N + h * H);
+            const uint16_t* s2 = sd + (size_t) row * (D / 32) + (c * N + h * H) / 32;
+#pragma unroll
+            for (int q = 0; q < HQ; ++q) { wq[r][q] = ntload2(w2 + lane + 32 * q); wd[r][q] = h2f(s2[(lane + 32 * q) >> 2]); }
+        } else {
+            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) (row - LR) * D + c * N + h * H);
+#pragma unroll
+            for (int q = 0; q < HQ; ++q) wb[r][q] = ntload(w4 + lane + 32 * q);
+        }
+    }
+    const int e0 = c * N + h * H;   // this slice's first element in D
+    __shared__ float gws[T];   // 2 * sigm(inj_prev[c] / HC) per token, once per block
+    if (t < T && m.a[t].apply) gws[t] = 2.0f * sigm(m.a[t].inj_prev[c] / (float) HC);
+    __syncthreads();
+    // stage R'[c,h] * w_norm for every token: one flattened (token, float4) loop, loads of several tokens in flight
+#pragma unroll 4
+    for (int it = t; it < T * (H / 4); it += TH) {
+        // H / 4 items per token (320; q4_lite 256), a multiple of the wave (static_assert): k is wave-uniform, so m.a[k] is a scalar load
+        const int k = __builtin_amdgcn_readfirstlane(it / (H / 4)), i = (it - k * (H / 4)) * 4;
+        const FusedGrArgs& a = m.a[k];
+        float4 r = *reinterpret_cast<const float4*>(a.R + e0 + i);
+        if (a.apply) {
+            const float gw = gws[k];
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + h * H + i);
+            r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y); r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + e0 + i);
+            const float4 v = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+            if constexpr (INJ) *reinterpret_cast<float4*>(&xs[k][i]) = v;
+            quant4(v, &xq[k][i >> 2], &xd[k][i >> 5], (i & 31) == 0);
+    }
+    if (rg < T) {   // the slice's sums of squares: row group k publishes token k's (same order as one block doing all)
+        {
+            const int k = rg;
+            const FusedGrArgs& a = m.a[k];
+            const float gw = a.apply ? 2.0f * sigm(a.inj_prev[c] / (float) HC) : 0.0f;
+            float s = 0.0f;
+            for (int i = t * 4; i < H; i += TH * 4) {
+                float4 r = *reinterpret_cast<const float4*>(a.R + e0 + i);
+                if (a.apply) {
+                    const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + h * H + i);
+                    r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y); r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+                }
+                s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, s))));   // explicit: the same in every instance
+            }
+            const float v = wsum(s);
+            if (lane == 0) sq[wv][0] = v;
+        }
+    }
+    __syncthreads();
+    if (rg < T && t == 0) {
+        float s = 0.0f;
+        for (int w = 0; w < WV; ++w) s += sq[w][0];
+        m.ss[rg * 2 * HC + slice] = s;
+    }
+#pragma unroll 1
+    for (int k = 0; k < T; ++k) {
+        float acc[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) acc[r] = 0.0f;
+#pragma unroll
+        for (int q = 0; q < HQ; ++q) {
+            const int ch = lane + 32 * q;                  // chunk of 8 values
+            const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
+            const float ad = xd[k][ch >> 2];
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
+                else if (INJ && any_inj) {
+                    if constexpr (INJ) {
+                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
+                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
+                    acc[r] = dot8(wb[r][q], x0, x1, acc[r]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = (rg * WV + wv) * RW + r;
+            const float v = wsum(acc[r]);
+            if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
+        }
+    }
+}
+
+template <int T, int RW, bool INJ = true>
+__device__ __forceinline__ void down_a8_any(const RdnaGr& m, const int bx, const int by) {
+    if constexpr (T >= 2 && T <= 5) down_a8_body_lds<T, RW, INJ>(m, bx, by);
+    else down_a8_body<T, RW, INJ>(m, bx, by);
+}
+
 template <int T, int RW, bool INJ = true>
 __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_down_a8(RdnaGr m) {
-    down_a8_body<T, RW, INJ>(m, blockIdx.x, blockIdx.y);
+    down_a8_any<T, RW, INJ>(m, blockIdx.x, blockIdx.y);
 }
 
 // STRATA_QFUSE: the consumer's q8_1 image of `mixed`, as fused_gr.cu's gr_q8_tail - the two blocks of a 32-column
@@ -465,6 +605,13 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     if (lane == 0) y->ds = q8_1_ds(d, sum);
 }
 
+// a workgroup barrier that orders LDS only: __syncthreads' workgroup fence waits for every outstanding global load in
+// WGP mode (vmcnt(0)), so the up pass's DRAM weight rows would be waited for at its first barrier instead of its dot
+__device__ __forceinline__ void lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
 template <int T, bool Q8 = false, bool A8 = false>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 
@@ -474,23 +621,23 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ float rs[T][HC];
     __shared__ float g[T][HC][UC];
     const int t = threadIdx.x;
-    // four lanes per row: quarter q reads uint4 q, q+4, ..., q+36 (10 of the row's 40) - issued first, so the DRAM
+    // four lanes per row: quarter q reads uint4 q, q+4, ..., q+4(UQ-1) (UQ of the row's LR / 8: 10 of 40) - issued first, so the DRAM
     // latency overlaps the partial folding below
     const int rr = t >> 2, q = t & 3;          // 64 rows: stream c = rr / UC, column dd = rr % UC
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
-    uint4 w[10];
-    uint2 w8[10];
-    float d8[10];
+    uint4 w[UQ];
+    uint2 w8[UQ];
+    float d8[UQ];
     if constexpr (Q8) {
         const int8_t* qu = m.a[0].r8_up;
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) { w8[u] = ntload2(w2 + q + 4 * u); d8[u] = h2f(su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]); }
+        for (int u = 0; u < UQ; ++u) { w8[u] = ntload2(w2 + q + 4 * u); d8[u] = h2f(su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]); }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
+        for (int u = 0; u < UQ; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
     float rv[T], wn = m.a[0].w_norm[i];
 #pragma unroll
@@ -530,7 +677,145 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
 #pragma unroll
-        for (int u = 0; u < 10; ++u) {
+        for (int u = 0; u < UQ; ++u) {
+            const int j = (q + 4 * u) * 8;
+            if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+            else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
+            else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
+        }
+        a += __shfl_xor(a, 1);
+        a += __shfl_xor(a, 2);
+        acc[k] = a;
+    }
+    if (q == 0) {
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            float r = rv[k];
+            if (a.apply) {
+                r = fmaf(a.bo_prev[d], 2.0f * sigm(a.inj_prev[c] / (float) HC), r);
+                a.R_out[i] = r;
+            }
+            g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);
+        }
+    }
+    __syncthreads();
+    if (t < T * UC) {
+        const int k = t / UC, col = t - k * UC;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
+        m.a[k].mixed[bx * UC + col] = s / (float) HC;
+    }
+    if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);   // STRATA_QFUSE
+}
+
+// [#20, superbaenawa b26c295d5] T2-T5 only: ss, partials and R issued before the DRAM weight rows, LDS-only barriers,
+// block 0 publishes lo / inject_out after the fold.  Same bits as up_body.  Measured per call: T2 -1.0, T3 -0.5, T4 -1.9,
+// T5 -1.7 us; T1 +0.6 us on one card (so it keeps up_body), T6+ see down_a8_body_lds.
+template <int T, bool Q8 = false, bool A8 = false>
+__device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
+
+    __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
+    __shared__ float lod[A8 ? T : 1][LR / 32];
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rs[T][HC];
+    __shared__ float injv[T][HC];
+    __shared__ float g[T][HC][UC];
+    const int t = threadIdx.x;
+    // four lanes per row: quarter q reads uint4 q, q+4, ..., q+4(UQ-1) (UQ of the row's LR / 8: 10 of 40) - issued before the fold, so
+    // the DRAM latency overlaps it
+    const int rr = t >> 2, q = t & 3;          // 64 rows: stream c = rr / UC, column dd = rr % UC
+    const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
+    // ss and the partials first, the DRAM weights after: vector loads complete in order, so the waits for rs and the
+    // fold below would otherwise wait for the weight rows too
+    constexpr int NI = (T * PR + TH - 1) / TH;
+    float ss0 = 0.0f, ss1 = 0.0f, ep = 0.0f;
+    float* rso = nullptr;
+    if (t < T * HC) {
+        const int k = t / HC, cs = t - k * HC;
+        ss0 = m.ss[k * 2 * HC + 2 * cs];
+        ss1 = m.ss[k * 2 * HC + 2 * cs + 1];
+        ep = m.a[k].eps;
+        rso = m.a[k].rs;
+    }
+    float pv[NI][2 * HC];
+#pragma unroll
+    for (int u = 0; u < NI; ++u) {
+        const int i = t + u * TH;
+        if (i < T * PR) {
+            const int k = i / PR, j = i - k * PR;
+            const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+#pragma unroll
+            for (int cc = 0; cc < 2 * HC; ++cc) pv[u][cc] = p[cc * PR];
+        }
+    }
+    float rv[T], wn = m.a[0].w_norm[i];
+#pragma unroll
+    for (int k = 0; k < T; ++k) rv[k] = m.a[k].R[i];
+    uint4 w[UQ];
+    uint2 w8[UQ];
+    float d8[UQ];
+    uint16_t s8[UQ];
+    if constexpr (Q8) {
+        const int8_t* qu = m.a[0].r8_up;
+        const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
+        const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
+#pragma unroll
+        for (int u = 0; u < UQ; ++u) { w8[u] = ntload2(w2 + q + 4 * u); s8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]; }
+    } else {
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+#pragma unroll
+        for (int u = 0; u < UQ; ++u) w[u] = ntload(w4 + q + 4 * u);
+    }
+    if (t < T * HC) {
+        const int k = t / HC, cs = t - k * HC;
+        const float s = ss0 + ss1;
+        rs[k][cs] = rsqrtf(s / (float) N + ep);
+        if (bx == 0) rso[cs] = rs[k][cs];
+    }
+    lds_barrier();
+#pragma unroll
+    for (int u = 0; u < NI; ++u) {
+        const int i = t + u * TH;
+        if (i >= T * PR) continue;
+        const int k = i / PR, j = i - k * PR;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], pv[u][2 * cc] + pv[u][2 * cc + 1], s);
+        if (j < LR) {
+            const float x = s / (float) HC;
+            lo[k][j] = x / (1.0f + __expf(-x));
+        } else {
+            injv[k][j - LR] = s;
+        }
+    }
+    lds_barrier();
+    if (bx == 0) {   // block 0 publishes lo and inject_out, token by token (uniform pointers: scalar loads)
+#pragma unroll 1
+        for (int k = 0; k < T; ++k) {
+            for (int j = t; j < LR; j += TH) m.a[k].lo[j] = lo[k][j];
+            if (t < HC && m.a[0].w_inject != nullptr) m.a[k].inject_out[t] = injv[k][t];
+        }
+    }
+    if constexpr (A8) {   // lo -> int8 per 32 (aligned 8-lane groups of float4)
+        for (int i = t; i < T * (LR / 4); i += TH) {
+            const int k = i / (LR / 4), f = i - k * (LR / 4);
+            const float4 v = *reinterpret_cast<const float4*>(&lo[k][4 * f]);
+            quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
+        }
+        lds_barrier();
+    }
+    if constexpr (Q8) {
+#pragma unroll
+        for (int u = 0; u < UQ; ++u) d8[u] = h2f(s8[u]);
+    }
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        float a = 0.0f;
+#pragma unroll
+        for (int u = 0; u < UQ; ++u) {
             const int j = (q + 4 * u) * 8;
             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
@@ -564,8 +849,14 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 }
 
 template <int T, bool Q8 = false, bool A8 = false>
-__global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
-    up_body<T, Q8, A8>(m, blockIdx.x);
+__device__ __forceinline__ void up_any(const RdnaGr& m, const int bx) {
+    if constexpr (T >= 2 && T <= 5) up_body_lds<T, Q8, A8>(m, bx);
+    else up_body<T, Q8, A8>(m, bx);
+}
+
+template <int T, bool Q8 = false, bool A8 = false>
+__global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) { STRATA_KACQ();
+    up_any<T, Q8, A8>(m, blockIdx.x);
 }
 
 // STRATA_GR_FUSED=1: the down and up passes of the A8 read (inject rows in their own blocks) in ONE launch - every
@@ -590,12 +881,365 @@ __device__ __forceinline__ void grid_barrier(unsigned* bar, unsigned nblocks) {
 }
 template <int T>
 __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused(RdnaGr m) {
-    constexpr int NBX = LR / (2 * WV) + 1;   // the down grid's x extent (row groups + the inject group)
     const int b = (int) blockIdx.x;
-    down_a8_body<T, 2, false>(m, b % NBX, b / NBX);
+    down_a8_any<T, 2, false>(m, b % NBX, b / NBX);
     grid_barrier(m.bar, gridDim.x);
-    if (b < UB) up_body<T, true, true>(m, b);
+    if (b < UB) up_any<T, true, true>(m, b);
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4gr2-20261206: STRATA_Q4_GR2 (default on; q4 shape only - Flash-Next keeps rdna_gr_fused): the same arithmetic
+// per element as rdna_gr_fused (down_a8_body<T, 2, false> + up_body<T, true, true>, bitwise), rescheduled:
+//  - the up pass's int8 rows (and R, w_norm, bo_prev at its columns) are issued before the down pass's dot, so their
+//    DRAM time overlaps the down pass and the grid barrier instead of following them;
+//  - the stream sums of squares come from the staging loop's own R' values (H / 4 == TH: one float4 a thread a token),
+//    not from a second pass over R that row group 0 ran token after token;
+//  - the up pass loads every partial it folds as float4 at once (no per-row-chunk round trip to L2 per token);
+//  - the grid barrier is one atomic: a 64-bit ticket counter that only grows (target = the next multiple of the grid).
+static_assert(H / 4 == TH, "rdna_gr_fused2: one float4 of a token's half-stream slice per thread");
+static_assert(PR % 4 == 0 && LR % 4 == 0, "rdna_gr_fused2: the fold reads float4 groups of partial rows");
+static_assert(PR - LR == 4 && WV == 8, "rdna_gr_fused2: the inject group runs its 4 rows x 2 tokens on the 8 waves");
+constexpr int PR4 = PR / 4;
+constexpr int UC2 = 2 * UC, UB2 = N / UC2;   // the up pass: 32 columns (one q8_1 group) a block, 64 blocks
+// rows a wave in the down pass: 4 (rdna_gr_fused's 2 x 136 blocks -> 72 blocks: each slice's R' is staged by 8 row
+// groups instead of 16, half the L2 traffic and staging work; harness: T1-T6 -0.2..0.4 us a read, T7-T8 even); the
+// per-row arithmetic is the same either way
+template <int T> constexpr int gr2_rw() { return 4; }
+template <int T> constexpr int gr2_nbx() { return LR / (gr2_rw<T>() * WV) + 1; }   // + the inject group
+static_assert(LR % (4 * WV) == 0, "rdna_gr_fused2: whole row groups at 4 rows a wave");
+static_assert(UC2 == 32 && UB2 <= (LR / (4 * WV)) * 2 * HC && kFusedGrMaxT * UC2 <= TH, "rdna_gr_fused2: whole q8_1 groups in the up blocks");
+__device__ __forceinline__ void grid_barrier_ticket(unsigned long long* cnt, unsigned nb) {
+    __syncthreads();
+    if (threadIdx.x < 32) {   // wave 0, wave-uniform spin (lane 0 only issues the atomic; no lane-divergent loop)
+        unsigned lo32 = 0, hi32 = 0;
+        if (threadIdx.x == 0) {
+            __threadfence();
+            const unsigned long long tk = atomicAdd(cnt, 1ull);
+            lo32 = (unsigned) tk; hi32 = (unsigned) (tk >> 32);
+        }
+        const unsigned long long tk = ((unsigned long long) __builtin_amdgcn_readfirstlane(hi32) << 32) | __builtin_amdgcn_readfirstlane(lo32);
+        const unsigned long long target = (tk / nb + 1) * nb;
+        for (;;) {
+            const unsigned long long v = __hip_atomic_load(cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const unsigned long long u = ((unsigned long long) __builtin_amdgcn_readfirstlane((unsigned) (v >> 32)) << 32) |
+                                         __builtin_amdgcn_readfirstlane((unsigned) v);
+            if (u >= target) break;
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    __threadfence();   // every wave: the other blocks' partials and sums
+}
+template <int T>
+__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused2(RdnaGr m) { STRATA_KACQ();
+    constexpr int RW2 = gr2_rw<T>(), NB2 = gr2_nbx<T>();
+    // the int8 rows (row groups 0..15) or, in the inject group, two tokens' float rows: one LDS region
+    constexpr int XQW = T * (H / 4) > 2 * H ? T * (H / 4) : 2 * H;
+    __shared__ __align__(16) uint32_t xqw[XQW];
+    uint32_t (*xq)[H / 4] = reinterpret_cast<uint32_t (*)[H / 4]>(xqw);
+    float (*xsi)[H] = reinterpret_cast<float (*)[H]>(xqw);
+    __shared__ float xd[T][H / 32];
+    __shared__ float sq[WV][T];
+    __shared__ __align__(16) uint32_t loq[T][LR / 4];
+    __shared__ float lod[T][LR / 32];
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rs[T][HC];
+    __shared__ float injv[T][HC];
+    __shared__ float g[T][HC][UC2];
+    const int b = (int) blockIdx.x, t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    const int rg = b % NB2, slice = b / NB2, c = slice >> 1, h = slice & 1, e0 = c * N + h * H;
+    const bool inj_blk = rg == LR / (RW2 * WV);
+    // the up pass: block ub of UB2 (the int8 row groups of slices 0..3) takes 32 columns, so it owns whole q8_1 groups;
+    // four lanes a row as up_body, each quad two rows: stream uc, columns ud and ud + 16
+    const int ub = slice * (NB2 - 1) + rg;
+    const bool up = !inj_blk && ub < UB2;
+    const int rr = t >> 2, q = t & 3, uc = rr / UC, dd = rr - uc * UC, ud = ub * UC2 + dd, ui = uc * N + ud;
+    uint2 w8[2][UQ];
+    uint4 s8[2];   // the row's UQ fp16 scales (lane quarter q reads chunk q + 4u: scale u)
+    static_assert(UQ == 8, "rdna_gr_fused2: a row's 8 scales are one uint4");
+    uint2 wq[RW2][HQ];
+    float wd[RW2][HQ];
+    if (!inj_blk) {
+        // the staging inputs first (L2), then the DRAM rows: vector loads return in order, so the staging below
+        // waits for its own loads only
+        const float4 gn = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
+        float4 sr[T], sb[T];
+        float sg[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            sr[k] = *reinterpret_cast<const float4*>(a.R + e0 + 4 * t);
+            // branch-free loads (a conditional load is waited for inside its branch): a token that does not apply reads
+            // its own R instead and discards the values
+            sg[k] = (a.apply ? a.inj_prev : a.R)[c];
+            sb[k] = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * t);
+        }
+        const int8_t* qd = m.a[0].r8_down;
+        const uint16_t* sd = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qd) + r8_soff((size_t) LR * D));
+#pragma unroll
+        for (int r = 0; r < RW2; ++r) {
+            const int row = (rg * WV + wv) * RW2 + r;
+            const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + e0);
+            const uint16_t* s2 = sd + (size_t) row * (D / 32) + e0 / 32;
+#pragma unroll
+            for (int qq = 0; qq < HQ; ++qq) { wq[r][qq] = ntload2(w2 + lane + 32 * qq); wd[r][qq] = h2f(s2[(lane + 32 * qq) >> 2]); }
+        }
+        // stage R'[c,h] * w_norm, token k = iteration k (thread t: elements 4t..4t+3); row group 0 also takes the sums of squares
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            float4 r = sr[k];
+            if (a.apply) {
+                const float gw = 2.0f * sigm(sg[k] / (float) HC);
+                const float4 bb = sb[k];
+                r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
+            }
+            const float4 v = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
+            quant4(v, &xq[k][t], &xd[k][t >> 3], (t & 7) == 0);
+            if (rg == 0) {
+                const float s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f))));
+                const float ws = wsum(s);
+                if (lane == 0) sq[wv][k] = ws;
+            }
+        }
+    }
+    if (up) {   // the up pass's DRAM rows, in flight across the down pass and the barrier
+        const int8_t* qu = m.a[0].r8_up;
+        const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
+#pragma unroll
+        for (int x = 0; x < 2; ++x) {
+            const size_t row = (size_t) ui + x * UC;
+            const uint2* w2 = reinterpret_cast<const uint2*>(qu + row * LR);
+#pragma unroll
+            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + q + 4 * u);
+            s8[x] = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
+        }
+    }
+    if (inj_blk) {
+        // inject_slice's items (row, token) with its arithmetic: wave w takes row w & 3 of token k0 + (w >> 2); the two
+        // tokens' R'[c,h] * w_norm rows are staged in LDS a round at a time, the BF16 row stays in registers
+        if (m.a[0].w_inject != nullptr) {
+            const int ir = wv & 3;
+            uint4 wb[HQ];
+            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) ir * D + e0);
+#pragma unroll
+            for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
+            const float4 gn = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
+#pragma unroll 1
+            for (int k0 = 0; k0 < T; k0 += 2) {
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    const int k = k0 + u;
+                    if (k < T) {
+                        const FusedGrArgs& a = m.a[k];
+                        float4 r = *reinterpret_cast<const float4*>(a.R + e0 + 4 * t);
+                        const float ip = (a.apply ? a.inj_prev : a.R)[c];
+                        const float4 bb = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * t);
+                        if (a.apply) {
+                            const float gw = 2.0f * sigm(ip / (float) HC);
+                            r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
+                        }
+                        *reinterpret_cast<float4*>(&xsi[u][4 * t]) = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
+                    }
+                }
+                lds_barrier();
+                const int k = k0 + (wv >> 2);
+                if (k < T) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int qq = 0; qq < HQ; ++qq) {
+                        const int i = (lane + 32 * qq) * 8;
+                        acc = dot8(wb[qq], *reinterpret_cast<const float4*>(&xsi[wv >> 2][i]), *reinterpret_cast<const float4*>(&xsi[wv >> 2][i + 4]), acc);
+                    }
+                    const float s = wsum(acc);
+                    if (lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + LR + ir] = s;
+                }
+                lds_barrier();
+            }
+        }
+    } else {
+        lds_barrier();   // LDS only: a full __syncthreads would wait for the up rows in flight (vmcnt(0))
+        if (rg == 0 && t < T) {
+            float s = 0.0f;
+            for (int w = 0; w < WV; ++w) s += sq[w][t];
+            m.ss[t * 2 * HC + slice] = s;
+        }
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            float acc[RW2];
+#pragma unroll
+            for (int r = 0; r < RW2; ++r) acc[r] = 0.0f;
+#pragma unroll
+            for (int qq = 0; qq < HQ; ++qq) {
+                const int ch = lane + 32 * qq;
+                const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
+                const float ad = xd[k][ch >> 2];
+#pragma unroll
+                for (int r = 0; r < RW2; ++r) acc[r] = fmaf(wd[r][qq] * ad, (float) dot8i(wq[r][qq], av), acc[r]);
+            }
+#pragma unroll
+            for (int r = 0; r < RW2; ++r) {
+                const int row = (rg * WV + wv) * RW2 + r;
+                const float v = wsum(acc[r]);
+                if (lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
+            }
+        }
+    }
+    grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 2), gridDim.x);
+    if (!up) return;
+    // ---- up pass (up_body<T, true, true>'s arithmetic)
+    constexpr int NF = T * PR4, NI = (NF + TH - 1) / TH;
+    float4 pv[NI][2 * HC];
+#pragma unroll
+    for (int u = 0; u < NI; ++u) {
+        const int f = t + u * TH;
+        if (f < NF) {
+            const int k = f / PR4, j = (f - k * PR4) * 4;
+            const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+#pragma unroll
+            for (int cc = 0; cc < 2 * HC; ++cc) pv[u][cc] = *reinterpret_cast<const float4*>(p + cc * PR);
+        }
+    }
+    if (t < T * HC) {
+        const int k = t / HC, cs = t - k * HC;
+        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
+        rs[k][cs] = rsqrtf(s / (float) N + m.a[0].eps);   // eps is the same for every token (fused_gr.hpp)
+    }
+    lds_barrier();
+#pragma unroll
+    for (int u = 0; u < NI; ++u) {
+        const int f = t + u * TH;
+        if (f >= NF) continue;
+        const int k = f / PR4, j = (f - k * PR4) * 4;
+        float s4[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float s = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                const float a0 = e == 0 ? pv[u][2 * cc].x : e == 1 ? pv[u][2 * cc].y : e == 2 ? pv[u][2 * cc].z : pv[u][2 * cc].w;
+                const float a1 = e == 0 ? pv[u][2 * cc + 1].x : e == 1 ? pv[u][2 * cc + 1].y : e == 2 ? pv[u][2 * cc + 1].z : pv[u][2 * cc + 1].w;
+                s = fmaf(rs[k][cc], a0 + a1, s);
+            }
+            s4[e] = s;
+        }
+        if (j < LR) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) { const float x = s4[e] / (float) HC; lo[k][j + e] = x / (1.0f + __expf(-x)); }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) injv[k][j - LR + e] = s4[e];
+        }
+    }
+    // the gate tail runs on all four lanes of a quad (after the DPP sums every lane holds the row's dots): lane q takes
+    // tokens q, q + 4; its token's arguments are picked from the kernel's (scalar) ones
+    constexpr int NG = (T + 3) / 4;
+    float rv[2][NG], bv[2][NG], wn[2], gu[NG];
+    bool ap[NG];
+    float* ro[NG];
+    {   // L2, after the fold (register pressure): consumed after the dot; branch-free (a token that does not apply reads its R)
+#pragma unroll
+        for (int x = 0; x < 2; ++x) wn[x] = m.a[0].w_norm[ui + x * UC];
+#pragma unroll
+        for (int i = 0; i < NG; ++i) {
+            const float *pR = m.a[4 * i].R, *pI = m.a[4 * i].inj_prev, *pB = m.a[4 * i].bo_prev;
+            bool apk = m.a[4 * i].apply;
+            float* pO = m.a[4 * i].R_out;
+#pragma unroll
+            for (int jj = 1; jj < 4; ++jj)
+                if (4 * i + jj < T && q == jj) {
+                    pR = m.a[4 * i + jj].R; pI = m.a[4 * i + jj].inj_prev; pB = m.a[4 * i + jj].bo_prev;
+                    apk = m.a[4 * i + jj].apply; pO = m.a[4 * i + jj].R_out;
+                }
+            ap[i] = apk; ro[i] = pO;
+            gu[i] = (apk ? pI : pR)[uc];   // before any R_out store (may alias)
+#pragma unroll
+            for (int x = 0; x < 2; ++x) { rv[x][i] = pR[ui + x * UC]; bv[x][i] = (apk ? pB : pR)[ud + x * UC]; }
+        }
+    }
+    lds_barrier();
+    if (ub == 0) {   // up block 0 publishes rs, lo and inject_out
+#pragma unroll 1
+        for (int k = 0; k < T; ++k) {
+            if (t < HC) m.a[k].rs[t] = rs[k][t];
+            for (int j = t; j < LR; j += TH) m.a[k].lo[j] = lo[k][j];
+            if (t < HC && m.a[0].w_inject != nullptr) m.a[k].inject_out[t] = injv[k][t];
+        }
+    }
+    for (int i = t; i < T * (LR / 4); i += TH) {   // lo -> int8 per 32
+        const int k = i / (LR / 4), f = i - k * (LR / 4);
+        const float4 v = *reinterpret_cast<const float4*>(&lo[k][4 * f]);
+        quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
+    }
+    lds_barrier();
+    float d8[2][UQ];
+#pragma unroll
+    for (int x = 0; x < 2; ++x)
+#pragma unroll
+        for (int u = 0; u < UQ; ++u) {
+            const unsigned w = u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
+                             : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
+            d8[x][u] = h2f((uint16_t) w);
+        }
+    float acc[2][T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {   // token-major: a token's int8 lo chunks serve both rows, then die
+        float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+        for (int u = 0; u < UQ; ++u) {
+            const int j = (q + 4 * u) * 8;
+            const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][j >> 2]);
+            const float ld = lod[k][j >> 5];
+            a0 = fmaf(d8[0][u] * ld, (float) dot8i(w8[0][u], lq), a0);
+            a1 = fmaf(d8[1][u] * ld, (float) dot8i(w8[1][u], lq), a1);
+        }
+        a0 += STRATA_DPP(a0, 0xB1);   // = __shfl_xor(a, 1): quad_perm [1,0,3,2]
+        a0 += STRATA_DPP(a0, 0x4E);   // = __shfl_xor(a, 2): quad_perm [2,3,0,1]
+        a1 += STRATA_DPP(a1, 0xB1);
+        a1 += STRATA_DPP(a1, 0x4E);
+        acc[0][k] = a0; acc[1][k] = a1;
+    }
+#pragma unroll
+    for (int i = 0; i < NG; ++i) {
+        const int k = 4 * i + q;
+        if (k < T) {
+#pragma unroll
+            for (int x = 0; x < 2; ++x) {
+                float ak = acc[x][4 * i];
+#pragma unroll
+                for (int jj = 1; jj < 4; ++jj) if (4 * i + jj < T && q == jj) ak = acc[x][4 * i + jj];
+                float r = rv[x][i];
+                if (ap[i]) {
+                    r = fmaf(bv[x][i], 2.0f * sigm(gu[i] / (float) HC), r);
+                    ro[i][ui + x * UC] = r;
+                }
+                g[k][uc][dd + x * UC] = r * wn[x] * rs[k][uc] * sigm(ak);
+            }
+        }
+    }
+    lds_barrier();
+    if (t < T * UC2) {   // wave k: token k's 32 columns = one q8_1 group (q8_tail's arithmetic, from the register)
+        const int k = __builtin_amdgcn_readfirstlane(t / UC2), col = t - k * UC2;   // wave-uniform: scalar argument loads
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
+        const float xi = s / (float) HC;
+        m.a[k].mixed[ub * UC2 + col] = xi;
+        if (m.a[0].q8_mixed != nullptr) {
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float d = q8_1_finite(amax / 127.0f);
+            const int8_t qv = q8_1_quant(xi, d, amax);
+            RdnaQ81* y = reinterpret_cast<RdnaQ81*>(m.a[k].q8_mixed) + ub;
+            y->qs[col] = qv;
+            if (col == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+}
+#endif
 
 __global__ void inj_check(const float* a, const float* b, const float* sa, const float* sb, int T, int apply, int inj, volatile float* rec) {
     if (threadIdx.x == 0) atomicAdd((int*) rec + 62, 1);
@@ -647,7 +1291,11 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
             static const bool inj_up = [] { const char* v = std::getenv("STRATA_GR_INJ_UP"); return v && v[0] == '1'; }();
             static const bool fused = [] { const char* v = std::getenv("STRATA_GR_FUSED"); return v && v[0] == '1'; }();
             if (inj_up && fused && m.bar != nullptr && sb == nullptr) {   // one launch (the profiler's stamps need two)
-                rdna_gr_fused<T><<<(LR / (2 * WV) + 1) * 2 * HC, TH, 0, st>>>(m);
+#if __has_include("strata/core/geometry_selected.hpp")
+                static const bool gr2 = [] { const char* v = std::getenv("STRATA_Q4_GR2"); return !(v && v[0] == '0'); }();
+                if (gr2) { rdna_gr_fused2<T><<<gr2_nbx<T>() * 2 * HC, TH, 0, st>>>(m); return; }
+#endif
+                rdna_gr_fused<T><<<NBX * 2 * HC, TH, 0, st>>>(m);
                 return;
             }
             if (inj_up) {   // the inject rows in their own blocks: no float copy of the rows in the int8 blocks
@@ -655,10 +1303,10 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
                 if (chk) {   // debug: the INJ kernel into a second part buffer, compared after the new one
                     RdnaGr m2 = m; m2.part = m.part + 22000; m2.ss = m2.part + (size_t) T * 2 * HC * PR;
                     rdna_gr_down_a8<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m2);
-                    rdna_gr_down_a8<T, 2, false><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
+                    rdna_gr_down_a8<T, 2, false><<<dim3(NBX, 2 * HC), TH, 0, st>>>(m);
                     inj_check<<<1, 256, 0, st>>>(m.part, m2.part, m.ss, m2.ss, T, m.a[0].apply ? 1 : 0, m.a[0].w_inject != nullptr, inj_rec());
                 } else
-                if (only != 2) rdna_gr_down_a8<T, 2, false><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
+                if (only != 2) rdna_gr_down_a8<T, 2, false><<<dim3(NBX, 2 * HC), TH, 0, st>>>(m);
                 if (sb) gpu_stamp(sb, si + 1, st);
                 if (only != 1) rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
                 return;

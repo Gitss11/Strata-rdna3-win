@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -3930,6 +3931,853 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
     else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4lat-20261206 (STRATA_Q4E, not compiled into the Flash-Next shape): Qwen4-35B-A3B's grouped decode experts
+// (n_embd 2048, n_ff 512; Q4_K / Q5_K / IQ4_XS gate/up, Q5_K / Q6_K down).  The default kernels there are
+// native_gu_kernel / native_down_kernel: one row per warp, one entry at a time - a Q5_K down row of 512 is one dot call
+// per lane, so a wave does one 11-byte load per lane and a warp_sum, and a 31-group window launches 256 x 56 such blocks.
+// Here: stream B's s27 kernels (several rows per warp, the weight words loaded once per chunk of entries; each row's
+// lane-strided k order, terms and warp_sum are Fmt<TY>::dot's, so every output is bitwise the default one's) for the
+// Q4_K / Q5_K gate/up and the Q5_K / Q6_K down (S27<14> below), and IQ4_XS gate/up keeps launch_gu.
+template<> struct S27<14> {   // Q6_K: vec_dot_q6_K_q8_1 split (the same impl, the same values)
+    struct W { int vl; int vh; int8_t sc[QR6_K * 4]; float d; };
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q6_K* b = (const block_q6_K*) vbq + kbx;
+        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+        const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+        W r;
+        r.vl = get_int_b2(b->ql, iqs);
+        r.vh = get_int_b2(b->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) r.sc[4 * i] = b->scales[scale_offset + 4 * i];
+        r.d = __half2float(b->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        int u[QR6_K];
+        float d8[QR6_K];
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            u[i] = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+            d8[i] = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+        }
+        return vec_dot_q6_K_q8_1_impl_mmvq(r.vl, r.vh, u, r.sc, r.d, d8);
+    }
+};
+static_assert(2048 / 32 <= S26_XMAX && 512 / 32 <= S26_HMAX, "q4e: the LDS rows hold n_embd 2048 / n_ff 512");
+
+int q4e_env(const char* name, int dflt) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' ? std::atoi(v) : dflt;
+}
+template<int TD, bool LX, bool TS>
+void q4e_down_rd(int rd, dim3 gd0, const NativeExpertLayout& L, cudaStream_t s, const unsigned long long* grp_ptr,
+                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, float* out) {
+    dim3 gd = gd0;
+    gd.x = (unsigned) (L.n_embd / (8 * rd));
+    switch (rd) {
+        case 1: s27_down_kernel<TD, LX, 1, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 2: s27_down_kernel<TD, LX, 2, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 4: s27_down_kernel<TD, LX, 4, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        default: s27_down_kernel<TD, LX, 8, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+    }
+}
+template<int TG, bool LX, bool TS>
+void q4e_gu_rg(int rg, const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+               const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, float* gate,
+               float* up) {
+    const dim3 g((unsigned) (2 * L.n_ff / (GU_ROWS * rg)), (unsigned) cap_groups);
+    switch (rg) {
+        case 1: s27_gu_kernel<TG, LX, 1, TS><<<g, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 2: s27_gu_kernel<TG, LX, 2, TS><<<g, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        default: s27_gu_kernel<TG, LX, 4, TS><<<g, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+    }
+}
+template<int TG> void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+                                float* gate, float* up);
+template<int TD> void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
+                                  float* out);
+template<int TG, bool LX, int RPW, bool TS>
+__device__ __forceinline__ void q4f_gu_kernel(const int g, const int bx, block_q8_1* __restrict__ s_x, const unsigned long long* __restrict__ grp_ptr,
+                                                     const int32_t* __restrict__ grp_start,
+                                                     const int32_t* __restrict__ n_groups,
+                                                     const int32_t* __restrict__ ent_tok,
+                                                     const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                     float* __restrict__ gate, float* __restrict__ up) {
+    using F = Fmt<TG>;
+    using S = S27<TG>;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = bx * GU_ROWS * RPW + warp;
+    const bool live = row0 + GU_ROWS * (RPW - 1) < 2 * L.n_ff;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* wr[RPW];
+    int rr[RPW];
+    bool upq[RPW];
+#pragma unroll
+    for (int q = 0; q < RPW; ++q) {
+        const int row = row0 + q * GU_ROWS;
+        upq[q] = row >= L.n_ff;
+        rr[q] = upq[q] ? row - (int) L.n_ff : row;
+        wr[q] = blob + (upq[q] ? L.up_off : 0) + (size_t) rr[q] * L.gu_row;
+    }
+    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        const block_q8_1* xbase = xq;
+        int off[GRP_NC];
+        if constexpr (LX) {
+            __syncthreads();   // the previous chunk is done with s_x
+            for (int i = threadIdx.x; i < n * xb; i += 256) {
+                const int c = i / xb, j = i - c * xb;
+                memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
+            }
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_XMAX;
+            xbase = s_x;
+            __syncthreads();
+        } else {
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+        }
+        if (!live) continue;
+        float s[RPW][GRP_NC];
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
+        for (int k = lane; k < nb * F::ipb; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            typename S::W w[RPW];
+#pragma unroll
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] += S::apply(w[q], xbase + off[c] + kbx * (F::qk / 32), iqs);
+        }
+        if constexpr (TS) {
+            constexpr int P = s26ts::pow2_ceil(RPW * GRP_NC);
+            float v[P];
+#pragma unroll
+            for (int j = 0; j < P; ++j) v[j] = j < RPW * GRP_NC ? s[j / GRP_NC][j % GRP_NC] : 0.0f;
+            const float sum = s26ts::tsum<P>(v, lane);
+            const int j = s26ts::tsum_token<P>(lane);
+            if (lane == s26ts::tsum_lane<P>(j) && j < RPW * GRP_NC) {
+                const int c = j % GRP_NC;
+#pragma unroll
+                for (int q = 0; q < RPW; ++q)
+                    if (j / GRP_NC == q && c < n) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = sum;
+            }
+            continue;
+        }
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n && lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = s[q][c];
+    }
+}
+
+template<int TD, bool LX, int RPW, bool TS>
+__device__ __forceinline__ void q4f_down_kernel(const int g, const int bx, block_q8_1* __restrict__ s_h, const unsigned long long* __restrict__ grp_ptr,
+                                                       const int32_t* __restrict__ grp_start,
+                                                       const int32_t* __restrict__ n_groups,
+                                                       const int32_t* __restrict__ ent_dst,
+                                                       const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                       float* __restrict__ out) {
+    using F = Fmt<TD>;
+    using S = S27<TD>;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = bx * 8 * RPW + warp;
+    const bool live = r0 + 8 * (RPW - 1) < L.n_embd;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* wr[RPW];
+#pragma unroll
+    for (int q = 0; q < RPW; ++q) wr[q] = blob + L.down_off + (size_t) (r0 + 8 * q) * L.d_row;
+    const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        const block_q8_1* hbase = hq;
+        int off[GRP_NC];
+        if constexpr (LX) {
+            __syncthreads();
+            for (int i = threadIdx.x; i < n * hb; i += 256) {
+                const int c = i / hb, j = i - c * hb;
+                memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
+            }
+            __syncthreads();
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_HMAX;
+            hbase = s_h;
+        } else {
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+        }
+        if (!live) continue;
+        float s[RPW][GRP_NC];
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
+        for (int k = lane; k < nb * F::ipb; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            typename S::W w[RPW];
+#pragma unroll
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] += S::apply(w[q], hbase + off[c] + kbx * (F::qk / 32), iqs);
+        }
+        if constexpr (TS) {
+            constexpr int P = s26ts::pow2_ceil(RPW * GRP_NC);
+            float v[P];
+#pragma unroll
+            for (int j = 0; j < P; ++j) v[j] = j < RPW * GRP_NC ? s[j / GRP_NC][j % GRP_NC] : 0.0f;
+            const float sum = s26ts::tsum<P>(v, lane);
+            const int j = s26ts::tsum_token<P>(lane);
+            const int q = j / GRP_NC, c = j % GRP_NC;
+            if (lane == s26ts::tsum_lane<P>(j) && j < RPW * GRP_NC && c < n)
+                out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = sum;
+            continue;
+        }
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = s[q][c];
+    }
+}
+
+// [claude] q4lat: STRATA_Q4F - one launch per layer for the Q4_K / Q5_K gate/up + Q5_K / Q6_K down experts.  Blocks take
+// tiles by an atomic ticket: first every group's gate/up tiles (group-major), then every group's down tiles.  The block
+// that finishes a group's last gate/up tile runs s26_swiglu_q8_1_kernel's expression over the group's entries and marks
+// the group ready; a down tile waits for its group's mark.  A waiting block waits only on tiles that running blocks have
+// already taken (tickets are taken in order, gate/up tiles never wait): no grid barrier, no wait on a block that may not be
+// resident, whatever else shares the card.  The tile bodies are s27_gu_kernel / s27_down_kernel's (q4f_gu_kernel /
+// q4f_down_kernel, generated from them with blockIdx -> the tile) and the SwiGLU is the same expression: every output is
+// the three-launch path's bits.  The counters are per (device, stream) slot; the last block to leave resets them.
+constexpr int Q4F_SLOTS = 16, Q4F_GMAX = 256;
+struct Q4fCtr { unsigned ticket, done, pad[2]; unsigned grp[Q4F_GMAX]; };
+__device__ Q4fCtr q4f_ctr[Q4F_SLOTS];
+
+__device__ __forceinline__ void q4f_swiglu_group(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
+                                                 block_q8_1* __restrict__ y, long long i0, long long i1) {
+#pragma clang fp contract(off)
+    for (long long i = i0 + threadIdx.x; i < i1; i += 256) {   // i1 - i0 = entries x n_ff, a multiple of 256: whole warps
+        const float g = gate[i];
+        const float xi = (g / (1.0f + __expf(-g))) * up[i];
+        h[i] = xi;
+        float amax = fabsf(xi), sum = xi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        const float d = q8_1_finite(amax / 127.0f);
+        const int8_t q = q8_1_quant(xi, d, amax);
+        const long long ib = i / 32, iqs = i % 32;
+        y[ib].qs[iqs] = q;
+        if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
+    }
+}
+
+// IQ4_XS gate/up: native_gu_multi_kernel<TG, false, true>'s full-warp rows (n_embd 2048 is not its 80-dot sub-16 shape;
+// no tail scale, so its s * 1.0f is s), GU_ROWS * Q4F_SLABS rows per tile, one slab after the other
+constexpr int Q4F_SLABS = 4;
+// [claude] q4exp round 3: the expert blobs as global (addrspace 1) pointers.  A pointer read from grp_ptr[] is generic,
+// so its loads were flat_load: those count in lgkmcnt as well as vmcnt, and every s_waitcnt lgkmcnt for an LDS read of the
+// activations also waited for all the weight loads in flight.  global_load counts only in vmcnt.  Same values, same bits.
+__device__ __forceinline__ const uint8_t* q4x_gptr(const unsigned long long a) {
+    return (const uint8_t*) (const __attribute__((address_space(1))) uint8_t*) a;
+}
+template<int TG>
+__device__ __forceinline__ void q4f_gu_rows(const int g, const int bx, const unsigned long long* __restrict__ grp_ptr,
+                                            const int32_t* __restrict__ grp_start, const int32_t* __restrict__ ent_tok,
+                                            const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
+                                            float* __restrict__ gate, float* __restrict__ up) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
+    const uint32_t* s_grid = nullptr;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+#pragma unroll 1
+    for (int sub = 0; sub < Q4F_SLABS; ++sub) {
+        const int row = (bx * Q4F_SLABS + sub) * GU_ROWS + warp;
+        const bool is_up = row >= L.n_ff;
+        const int r = is_up ? row - (int) L.n_ff : row;
+        float* dst = is_up ? up : gate;
+        const uint8_t* wr = (const uint8_t*) q4x_gptr(grp_ptr[g]) + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const int off1[1] = { ent_tok[e] * xb };
+                float s1[1];
+                row_dot_multi<TG, 1, true, false>(wr, xq, off1, 1, nb, lane, s1, s_grid);
+                if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
+            } else if (n == 2) {
+                const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
+                float s2[2];
+                row_dot_multi<TG, 2, true, false>(wr, xq, off2, 2, nb, lane, s2, s_grid);
+                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+            } else if (n == 3) {
+                const int off3[3] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb };
+                float s3[3];
+                row_dot_multi<TG, 3, true, false>(wr, xq, off3, 3, nb, lane, s3, s_grid);
+                if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = s3[lane];
+            } else {
+                const int off4[4] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb, ent_tok[e + 3] * xb };
+                float s4[4];
+                row_dot_multi<TG, 4, true, false>(wr, xq, off4, 4, nb, lane, s4, s_grid);
+                if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = s4[lane];
+            }
+        }
+    }
+}
+
+// [claude] q4exp-20261207: the q4x tile bodies (STRATA_Q4F_PF 1 / 2, default 2).  The kernel only runs at n_embd 2048 /
+// n_ff 512, so a row's calls per lane (KI) are compile-time, and:
+//  - a tile's first lane round of weight words is loaded before the activations are staged (gate/up) or before the
+//    group's mark is awaited (down: q4lat loaded them only after the wait);
+//  - the dot loop is specialised on the chunk's entry count (1-4): no branch per (row, entry), so an entry's activation
+//    words are read from LDS once per call and shared by the tile's rows (q4lat: three LDS reads and waits per
+//    (row, entry, call));
+//  - the apply's integer products are v_mul_i32_i24 (full rate) instead of v_mul_lo_u32 (quarter rate), see Q4xOp;
+//  - the Q5_K down runs 4 rows a warp (8 spills with the specialised loop), the Q5_K / Q6_K layer at <= 192 VGPRs.
+// Each accumulator still adds the calls k = lane, lane + 32, ... in order with the same load / apply values, then the
+// same butterfly (K-quants) or warp_sum (IQ4_XS): every output is the q4lat bodies' bits (expert bench hashes, all
+// layer types and shapes; serve replies 46/46).  The weight side is Q4xS<TY> / Q4xOp<TY>: a new block type (Q8_0)
+// is a Q4xS / Q4xOp specialisation, a Fmt<TY> and a q4e_grouped dispatch entry.
+constexpr int Q4F_H = 2048, Q4F_FF = 512;
+#ifdef STRATA_Q4F_TRACE   // [claude] q4exp: per-ticket timestamps (a separate measurement build only)
+__device__ unsigned long long q4f_trace[16384][4];
+__device__ unsigned long long q4f_tblk[2048];
+#define Q4F_T(i, v) if (threadIdx.x == 0) q4f_trace[t][i] = (v)
+#else
+#define Q4F_T(i, v)
+#endif
+template<int TY> struct Q4xS {   // the weight side: S27<TY> (Q4_K / Q5_K / Q6_K) or Split<23> (IQ4_XS)
+    using W = typename S27<TY>::W;
+    __device__ static W load(const void* __restrict__ v, int kbx, int iqs) { return S27<TY>::load(v, kbx, iqs); }
+};
+template<> struct Q4xS<23> {
+    using W = Split<23>::W;
+    __device__ static W load(const void* __restrict__ v, int kbx, int iqs) { return Split<23>::load<false>(v, kbx, iqs); }
+};
+template<int TY, bool MUL24> struct Q4xOp {
+    __device__ static float apply(const typename S27<TY>::W& r, const block_q8_1* __restrict__ b, int iqs) { return S27<TY>::apply(r, b, iqs); }
+};
+template<> struct Q4xOp<23, false> {
+    __device__ static float apply(const Split<23>::W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<23>::apply(r, b, iqs); }
+};
+template<> struct Q4xOp<23, true> {   // IQ4_XS: Split<23>::apply (|sumi| <= 8 x 127 x 127, ls - 32 in [-32, 31])
+    __device__ static float apply(const Split<23>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int u0 = get_int_b4(bq8_1[iqs / 4].qs, j + 0);
+            const int u1 = get_int_b4(bq8_1[iqs / 4].qs, j + 4);
+            sumi = ggml_cuda_dp4a(r.v[j].x, u0, sumi);
+            sumi = ggml_cuda_dp4a(r.v[j].y, u1, sumi);
+        }
+        sumi = __mul24(sumi, r.ls - 32);
+        const float d = r.dw * __low2float(bq8_1[iqs / 4].ds);
+        return d * sumi;
+    }
+};
+template<> struct Q4xOp<12, true> {   // Q4_K: vec_dot_q4_K_q8_1_impl_vmmq
+    __device__ static float apply(const S27<12>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
+        const uint8_t* sc = (const uint8_t*) r.aux;
+        const uint8_t* m = sc + 2;
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR4_K; ++i) {
+            const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
+            const float d8 = __low2float(bq8i->ds);
+            const int* q8 = (const int*) bq8i->qs + ((iqs / 2) % 4);
+            const int u0 = q8[0], u1 = q8[4];
+            const int v0i = (r.v[0] >> (4 * i)) & 0x0F0F0F0F;
+            const int v1i = (r.v[1] >> (4 * i)) & 0x0F0F0F0F;
+            const int dot1 = ggml_cuda_dp4a(v1i, u1, ggml_cuda_dp4a(v0i, u0, 0));
+            const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
+            sumf_d += d8 * __mul24(dot1, (int) sc[i]);
+            sumf_m += d8 * __mul24(dot2, (int) m[i]);
+        }
+        const float2 dm4f = __half22float2(r.dm);
+        return dm4f.x * sumf_d - dm4f.y * sumf_m;
+    }
+};
+template<> struct Q4xOp<13, true> {   // Q5_K: vec_dot_q5_K_q8_1_impl_vmmq
+    __device__ static float apply(const S27<13>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const uint8_t* sc = (const uint8_t*) r.aux;
+        const uint8_t* m = sc + 2;
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR5_K; ++i) {
+            const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
+            const float d8 = __low2float(bq8i->ds);
+            const int* q8 = (const int*) bq8i->qs + ((iqs / 2) % 4);
+            const int u0 = q8[0], u1 = q8[4];
+            const int vl0i = (r.vl[0] >> (4 * i)) & 0x0F0F0F0F;
+            const int vl1i = (r.vl[1] >> (4 * i)) & 0x0F0F0F0F;
+            const int vh0i = ((r.vh[0] >> i) << 4) & 0x10101010;
+            const int vh1i = ((r.vh[1] >> i) << 4) & 0x10101010;
+            const int v0i = vl0i | vh0i;
+            const int v1i = vl1i | vh1i;
+            const int dot1 = ggml_cuda_dp4a(v0i, u0, ggml_cuda_dp4a(v1i, u1, 0));
+            const int dot2 = ggml_cuda_dp4a(0x01010101, u0, ggml_cuda_dp4a(0x01010101, u1, 0));
+            sumf_d += d8 * __mul24(dot1, (int) sc[i]);
+            sumf_m += d8 * __mul24(dot2, (int) m[i]);
+        }
+        const float2 dm5f = __half22float2(r.dm);
+        return dm5f.x * sumf_d - dm5f.y * sumf_m;
+    }
+};
+template<> struct Q4xOp<14, true> {   // Q6_K: vec_dot_q6_K_q8_1_impl_mmvq
+    __device__ static float apply(const S27<14>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+            const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+            const int sc = r.sc[4 * i];
+            const int vil = (r.vl >> (4 * i)) & 0x0F0F0F0F;
+            const int vih = ((r.vh >> (4 * i)) << 4) & 0x30303030;
+            const int vi = __vsubss4(vil | vih, 0x20202020);
+            sumf += d8 * __mul24(STRATA_DP4A(vi, u, 0), sc);
+        }
+        return r.d * sumf;
+    }
+};
+template<int TY, int RPW, int KP, int NC>
+__device__ __forceinline__ void q4x_acc(const typename Q4xS<TY>::W (&w)[KP][RPW], const int i0, const block_q8_1* __restrict__ xs,
+                                        const int (&off)[GRP_NC], const int lane, float (&s)[RPW][GRP_NC]) {
+    using F = Fmt<TY>;
+#pragma unroll
+    for (int i = 0; i < KP; ++i) {
+        const int k = lane + 32 * (i0 + i), kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) s[q][c] += Q4xOp<TY, true>::apply(w[i][q], xs + off[c] + kbx * (F::qk / 32), iqs);
+    }
+}
+template<int TY, int RPW, int KP>
+__device__ __forceinline__ void q4x_load(typename Q4xS<TY>::W (&w)[KP][RPW], const uint8_t* const (&wr)[RPW], const int i0, const int lane) {
+    using F = Fmt<TY>;
+#pragma unroll
+    for (int i = 0; i < KP; ++i) {
+        const int k = lane + 32 * (i0 + i);
+#pragma unroll
+        for (int q = 0; q < RPW; ++q) w[i][q] = Q4xS<TY>::load(wr[q], k / F::ipb, F::step * (k % F::ipb));
+    }
+}
+// the row set's dots over one staged chunk of n entries, KP lane rounds of weights at a time (round 0 preloaded)
+template<int TY, int RPW, int KI, int KP>
+__device__ __forceinline__ void q4x_dots(typename Q4xS<TY>::W (&w)[KP][RPW], const uint8_t* const (&wr)[RPW], const block_q8_1* __restrict__ xs,
+                                         const int (&off)[GRP_NC], const int n, const int lane, float (&s)[RPW][GRP_NC]) {
+    static_assert(KI % KP == 0, "q4x: KP divides KI");
+#pragma unroll
+    for (int i0 = 0; i0 < KI; i0 += KP) {
+        if (i0) q4x_load<TY, RPW, KP>(w, wr, i0, lane);
+        switch (n) {
+            case 1: q4x_acc<TY, RPW, KP, 1>(w, i0, xs, off, lane, s); break;
+            case 2: q4x_acc<TY, RPW, KP, 2>(w, i0, xs, off, lane, s); break;
+            case 3: q4x_acc<TY, RPW, KP, 3>(w, i0, xs, off, lane, s); break;
+            default: q4x_acc<TY, RPW, KP, 4>(w, i0, xs, off, lane, s); break;
+        }
+    }
+}
+// double-buffered: lane round i + 1's weights are loaded before round i's dots (w[0] holds round 0 on entry)
+template<int TY, int RPW, int KI>
+__device__ __forceinline__ void q4x_dots_db(typename Q4xS<TY>::W (&w)[2][RPW], const uint8_t* const (&wr)[RPW], const block_q8_1* __restrict__ xs,
+                                            const int (&off)[GRP_NC], const int n, const int lane, float (&s)[RPW][GRP_NC]) {
+    using WR = typename Q4xS<TY>::W (&)[1][RPW];
+#pragma unroll
+    for (int i = 0; i < KI; ++i) {
+        if (i + 1 < KI) q4x_load<TY, RPW, 1>(reinterpret_cast<WR>(w[(i + 1) & 1]), wr, i + 1, lane);
+        WR wi = reinterpret_cast<WR>(w[i & 1]);
+        switch (n) {
+            case 1: q4x_acc<TY, RPW, 1, 1>(wi, i, xs, off, lane, s); break;
+            case 2: q4x_acc<TY, RPW, 1, 2>(wi, i, xs, off, lane, s); break;
+            case 3: q4x_acc<TY, RPW, 1, 3>(wi, i, xs, off, lane, s); break;
+            default: q4x_acc<TY, RPW, 1, 4>(wi, i, xs, off, lane, s); break;
+        }
+    }
+}
+template<int RPW>
+__device__ __forceinline__ float q4x_tsum(const float (&s)[RPW][GRP_NC], const int lane, int& j) {
+    constexpr int P = s26ts::pow2_ceil(RPW * GRP_NC);
+    float v[P];
+#pragma unroll
+    for (int jj = 0; jj < P; ++jj) v[jj] = jj < RPW * GRP_NC ? s[jj / GRP_NC][jj % GRP_NC] : 0.0f;
+    const float sum = s26ts::tsum<P>(v, lane);
+    j = s26ts::tsum_token<P>(lane);
+    if (lane != s26ts::tsum_lane<P>(j) || j >= RPW * GRP_NC) j = -1;
+    return sum;
+}
+// gate/up tile: RPW passes of GU_ROWS rows (one a warp) = q4f_gu_kernel's / q4f_gu_rows' row set
+template<int TG, int RPW, int KP, bool DB = false>
+__device__ __forceinline__ void q4x_gu_tile(const int g, const int bx, block_q8_1* __restrict__ s_x,
+                                            const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                            const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
+                                            const NativeExpertLayout& L, float* __restrict__ gate, float* __restrict__ up) {
+    using F = Fmt<TG>;
+    constexpr int NK = (Q4F_H / F::qk) * F::ipb, KI = NK / 32, xb = Q4F_H / 32;
+    static_assert(NK % 32 == 0, "q4x: whole lane rounds");
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = bx * GU_ROWS * RPW + warp;
+    const uint8_t* blob = q4x_gptr(grp_ptr[g]);
+    const uint8_t* wr[RPW];
+    int rr[RPW];
+    bool upq[RPW];
+#pragma unroll
+    for (int q = 0; q < RPW; ++q) {
+        const int row = row0 + q * GU_ROWS;
+        upq[q] = row >= Q4F_FF;
+        rr[q] = upq[q] ? row - Q4F_FF : row;
+        wr[q] = blob + (upq[q] ? L.up_off : 0) + (size_t) rr[q] * L.gu_row;
+    }
+    typename Q4xS<TG>::W w[DB ? 2 : KP][RPW];
+    using W1 = typename Q4xS<TG>::W (&)[1][RPW];
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        if constexpr (DB) q4x_load<TG, RPW, 1>(reinterpret_cast<W1>(w[0]), wr, 0, lane);
+        else q4x_load<TG, RPW, KP>(w, wr, 0, lane);   // before the staging (the first chunk: before the activations arrive)
+        __syncthreads();   // the previous chunk / tile is done with s_x
+        for (int i = threadIdx.x; i < n * xb; i += 256) {
+            const int c = i / xb, j = i - c * xb;
+            memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
+        }
+        int off[GRP_NC];
+#pragma unroll
+        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_XMAX;
+        __syncthreads();
+        float s[RPW][GRP_NC];
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
+        if constexpr (DB) q4x_dots_db<TG, RPW, KI>(w, wr, s_x, off, n, lane, s);
+        else q4x_dots<TG, RPW, KI, KP>(w, wr, s_x, off, n, lane, s);
+        if constexpr (TG == 23) {   // q4f_gu_rows / row_dot_multi: warp_sum per (row, entry), lane c stores entry c
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) {
+                        const float v = warp_sum(s[q][c]);
+                        if (lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * Q4F_FF + rr[q]] = v;
+                    }
+        } else {   // q4f_gu_kernel<.., TS = true>: the transposed butterfly
+            int j;
+            const float sum = q4x_tsum<RPW>(s, lane, j);
+            if (j >= 0) {
+                const int c = j % GRP_NC;
+#pragma unroll
+                for (int q = 0; q < RPW; ++q)
+                    if (j / GRP_NC == q && c < n) (upq[q] ? up : gate)[(size_t) (e + c) * Q4F_FF + rr[q]] = sum;
+            }
+        }
+    }
+}
+// down tile: the weights first, then the wait for the group's hq (whole wave 0 polls; readfirstlane keeps the loop
+// wave-uniform), then q4f_down_kernel's chunks
+template<int TD, int RPW, int KP>
+__device__ __forceinline__ void q4x_down_tile(const int g, const int bx, block_q8_1* __restrict__ s_h,
+                                              const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                              const int32_t* __restrict__ ent_dst, const block_q8_1* __restrict__ hq,
+                                              const NativeExpertLayout& L, float* __restrict__ out,
+                                              const unsigned* __restrict__ ready, unsigned need, const int t) {
+    using F = Fmt<TD>;
+    constexpr int NK = (Q4F_FF / F::qk) * F::ipb, KI = NK / 32, hb = Q4F_FF / 32;
+    static_assert(NK % 32 == 0, "q4x: whole lane rounds");
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = bx * 8 * RPW + warp;
+    const uint8_t* blob = q4x_gptr(grp_ptr[g]);
+    const uint8_t* wr[RPW];
+#pragma unroll
+    for (int q = 0; q < RPW; ++q) wr[q] = blob + L.down_off + (size_t) (r0 + 8 * q) * L.d_row;
+    typename Q4xS<TD>::W w[KP][RPW];
+    q4x_load<TD, RPW, KP>(w, wr, 0, lane);
+    if (threadIdx.x < 32)
+        while (__builtin_amdgcn_readfirstlane(__hip_atomic_load(ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) < need)
+            __builtin_amdgcn_s_sleep(1);
+    __syncthreads();
+    Q4F_T(2, wall_clock64());
+    (void) t;
+    __threadfence();   // every wave: hq as the SwiGLU block wrote it
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        if (e != e0) {
+            q4x_load<TD, RPW, KP>(w, wr, 0, lane);
+            __syncthreads();   // the previous chunk is done with s_h
+        }
+        for (int i = threadIdx.x; i < n * hb; i += 256) {
+            const int c = i / hb, j = i - c * hb;
+            memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
+        }
+        __syncthreads();
+        int off[GRP_NC];
+#pragma unroll
+        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_HMAX;
+        float s[RPW][GRP_NC];
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
+        q4x_dots<TD, RPW, KI, KP>(w, wr, s_h, off, n, lane, s);
+        int j;
+        const float sum = q4x_tsum<RPW>(s, lane, j);
+        const int q = j / GRP_NC, c = j % GRP_NC;
+        if (j >= 0 && c < n) out[(size_t) ent_dst[e + c] * Q4F_H + r0 + 8 * q] = sum;
+    }
+}
+
+constexpr unsigned Q4F_WV = 32;
+// The scheduler's atomics come from the whole wave 0 (never under if (threadIdx.x == 0) in this persistent loop:
+// gfx1100 / clang 22 may thread the other lanes past lane 0's atomic).  Every lane adds 1 (a uniform value: the
+// atomic optimizer issues one add of popcount(exec) with no per-lane scan, which cost ~0.3 us an atomic), so the
+// counters count in units of Q4F_WV and lane 0's old value / Q4F_WV is the ticket.  The next ticket's value is read
+// (readfirstlane) only at the next tile.
+// V: 0 = the q4lat tile bodies; 1 = q4x round 1 (gate/up 4 rows a warp); 2 = q4x round 3 (default): the K-quant gate/up
+// at 2 rows a warp with the lane rounds double-buffered.  IQ4_XS gate/up keeps q4f_gu_rows in both: q4x_gu_tile there
+// was faster (-5% on layer 0) but not bitwise on every layer (layer 6: one element of 57344 one ulp off, which flips an
+// hq rounding; replies 36/46).
+// WPE > 0: amdgpu_waves_per_eu(WPE).
+template<int TG, int TD, int RG, int RD, int V, int WPE>
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) q4f_kernel(
+        const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+        const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ X,
+        NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up, float* __restrict__ h, block_q8_1* __restrict__ hq,
+        float* __restrict__ out, Q4fCtr* __restrict__ c) { STRATA_KACQ_IF(TG == 12);   // [claude] q4aql: the other tilings keep the packet acquire (+2.0..2.5 us in-kernel)
+    __shared__ block_q8_1 s_b[GRP_NC * S26_XMAX];
+    __shared__ int s_t, s_last;
+    constexpr bool QG = V > 0 && TG != 23, QD = V > 0;   // the q4x gate/up and down bodies
+    const int G = *n_groups;
+    const int ngu = (int) (2 * L.n_ff / (GU_ROWS * (TG == 23 && !QG ? Q4F_SLABS : RG))), nd = (int) (L.n_embd / (8 * RD));
+    const int tot_gu = G * ngu, tot = tot_gu + G * nd;
+    constexpr unsigned U = Q4F_WV;
+    const bool w0 = threadIdx.x < 32;
+    // wave 0 takes the next ticket while the block works on the current one.  Still no wait on a block that may not run:
+    // a ticket taken behind a gate/up tile is processed after that tile, which never waits; a ticket taken behind a down
+    // tile is itself a down tile (or past the end), and down tiles wait only on gate/up tiles.
+    unsigned nxt = 0;
+#ifdef STRATA_Q4F_TRACE
+    if (threadIdx.x == 0) q4f_tblk[blockIdx.x] = wall_clock64();
+#endif
+    if (w0) nxt = atomicAdd(&c->ticket, 1u);
+    for (;;) {
+        __syncthreads();   // every thread has read the previous s_t / s_last
+        if (w0) {
+            const int cur = (int) (__builtin_amdgcn_readfirstlane(nxt) / U);   // lane 0's old value
+            s_t = cur;
+            if (cur < tot) nxt = atomicAdd(&c->ticket, 1u);
+        }
+        __syncthreads();
+        const int t = s_t;
+        if (t >= tot) break;
+        Q4F_T(0, ((unsigned long long) blockIdx.x << 32) | (unsigned) t);
+        Q4F_T(1, wall_clock64());
+        if (t < tot_gu) {
+            const int g = t / ngu;
+            if constexpr (QG) q4x_gu_tile<TG, RG, 1, V == 2>(g, t - g * ngu, s_b, grp_ptr, grp_start, ent_tok, X, L, gate, up);
+            else if constexpr (TG == 23) q4f_gu_rows<TG>(g, t - g * ngu, grp_ptr, grp_start, ent_tok, X, L, gate, up);
+            else q4f_gu_kernel<TG, true, RG, true>(g, t - g * ngu, s_b, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            Q4F_T(2, wall_clock64());
+            __threadfence();
+            __syncthreads();
+            if (w0) s_last = __builtin_amdgcn_readfirstlane(atomicAdd(&c->grp[g], 1u)) / U == (unsigned) (ngu - 1);
+            __syncthreads();
+            if (s_last) {
+                __threadfence();   // every wave: the other blocks' gate / up rows (no stale L0 lines)
+                q4f_swiglu_group(gate, up, h, hq, (long long) grp_start[g] * L.n_ff, (long long) grp_start[g + 1] * L.n_ff);
+                __threadfence();
+                __syncthreads();
+                if (w0) atomicAdd(&c->grp[g], 1u);   // ngu + 1 (x U): the group's hq is ready
+            }
+            Q4F_T(3, wall_clock64());
+        } else {
+            const int u = t - tot_gu, g = u / nd;
+            if constexpr (QD) {
+                constexpr int KPD = (Q4F_FF / Fmt<TD>::qk) * Fmt<TD>::ipb / 32;   // every lane round (1 or 2)
+                q4x_down_tile<TD, RD, KPD>(g, u - g * nd, s_b, grp_ptr, grp_start, ent_dst, hq, L, out, &c->grp[g], (unsigned) (ngu + 1) * U, t);
+            } else {
+                if (w0)
+                    while (__builtin_amdgcn_readfirstlane(__hip_atomic_load(&c->grp[g], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) <
+                           (unsigned) (ngu + 1) * U)
+                        __builtin_amdgcn_s_sleep(1);
+                __syncthreads();
+                Q4F_T(2, wall_clock64());
+                __threadfence();   // every wave: hq as the SwiGLU block wrote it
+                q4f_down_kernel<TD, true, RD, true>(g, u - g * nd, s_b, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            }
+            Q4F_T(3, wall_clock64());
+        }
+    }
+    if (w0) {
+        __threadfence();
+        if (__builtin_amdgcn_readfirstlane(atomicAdd(&c->done, 1u)) / U == gridDim.x - 1) {
+            // every block has left the loop: reset for the next launch
+            for (int g = (int) threadIdx.x; g < G; g += 32) atomicExch(&c->grp[g], 0u);
+            __threadfence();
+            if (threadIdx.x == 0) {
+                atomicExch(&c->ticket, 0u);
+                atomicExch(&c->done, 0u);
+            }
+        }
+    }
+}
+
+Q4fCtr* q4f_slot(cudaStream_t s) {
+    static std::mutex m;
+    static std::vector<std::pair<std::pair<int, cudaStream_t>, int>> map;
+    static int next[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int sdev = dev;
+    if (s != nullptr && (hipStreamGetDevice(s, &sdev) != hipSuccess || sdev != dev)) return nullptr;   // the slot is the current device's
+    std::lock_guard<std::mutex> lk(m);
+    int slot = -1;
+    for (auto& e : map)
+        if (e.first.first == dev && e.first.second == s) slot = e.second;
+    if (slot < 0) {
+        if (dev < 0 || dev >= 64 || next[dev] >= Q4F_SLOTS) return nullptr;
+        slot = next[dev]++;
+        map.push_back({{dev, s}, slot});
+    }
+    Q4fCtr* base = nullptr;
+    if (hipGetSymbolAddress((void**) &base, HIP_SYMBOL(q4f_ctr)) != hipSuccess) return nullptr;
+    return base + slot;
+}
+// STRATA_Q4F=0: the three-launch q4e path; STRATA_Q4F_BLOCKS: the persistent grid (384: ~2 resident rounds at 9 waves/SIMD)
+// STRATA_Q4F_BLOCKS: the persistent grid (384: ~2 resident rounds)
+template<int TG, int TD, int V, int WPE>
+bool q4f_launch_v(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                  const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
+    // V 2: gate/up 2 rows a warp (16 a tile) double-buffered; q4x: the Q5_K down at 8 rows a warp spills
+    constexpr bool QG = V > 0 && TG != 23;   // as in q4f_kernel
+    constexpr int RG = V == 2 && QG ? 2 : 4, RD = TD == 13 && V == 0 ? 8 : 4;
+    if (cap_groups > Q4F_GMAX) return false;
+    Q4fCtr* c = q4f_slot(s);
+    if (c == nullptr) return false;
+    const int64_t tiles = cap_groups * (2 * L.n_ff / (GU_ROWS * (TG == 23 && !QG ? Q4F_SLABS : RG)) + L.n_embd / (8 * RD));
+    const unsigned nb = (unsigned) std::min<int64_t>(blocks, tiles);
+    q4f_kernel<TG, TD, RG, RD, V, WPE><<<nb, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, h, hq, out, c);
+#ifdef STRATA_Q4F_TRACE
+    hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+    (void) hipStreamIsCapturing(s, &cs);
+    static long long n_launch = 0;   // Q4F_TRACE_EVERY=n: dump only every n-th launch (the others run back to back: warm clocks)
+    static const long long every = std::getenv("Q4F_TRACE_EVERY") ? std::atoll(std::getenv("Q4F_TRACE_EVERY")) : 1;
+    if (cs == hipStreamCaptureStatusNone && std::getenv("Q4F_TRACE_OUT") && ++n_launch % every == 0) {
+        static std::vector<unsigned long long> tb(16384 * 4), bb(2048);
+        (void) cudaStreamSynchronize(s);
+        int G = 0;
+        (void) cudaMemcpy(&G, n_groups, 4, cudaMemcpyDeviceToHost);
+        (void) hipMemcpyFromSymbol(tb.data(), HIP_SYMBOL(q4f_trace), tb.size() * 8);
+        (void) hipMemcpyFromSymbol(bb.data(), HIP_SYMBOL(q4f_tblk), bb.size() * 8);
+        const long long ngu = 2 * L.n_ff / (GU_ROWS * (TG == 23 && !QG ? Q4F_SLABS : RG)), nd = L.n_embd / (8 * RD), tot = G * (ngu + nd);
+        if (FILE* f = std::fopen(std::getenv("Q4F_TRACE_OUT"), "ab")) {
+            long long hdr[6] = {TG, TD, G, ngu, nd, (long long) nb};
+            std::fwrite(hdr, 8, 6, f);
+            std::fwrite(bb.data(), 8, nb, f);
+            std::fwrite(tb.data(), 8, (size_t) tot * 4, f);
+            std::fclose(f);
+        }
+    }
+#endif
+    return true;
+}
+// [claude] q4exp: STRATA_Q4F_PF = the tile bodies (V above; default 2), STRATA_Q4F_WPE = waves_per_eu (default 8 for
+// the Q5_K / Q6_K layer - bench: it helps only there - else 0)
+template<int TG, int TD>
+bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
+    static const int v = q4e_env("STRATA_Q4F_PF", 2), wpe = q4e_env("STRATA_Q4F_WPE", TG == 13 && TD == 14 ? 8 : 0);
+#define Q4F_V(V, W) q4f_launch_v<TG, TD, V, W>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks)
+    if (v == 0) return Q4F_V(0, 0);
+    if (v == 1) return wpe == 8 ? Q4F_V(1, 8) : Q4F_V(1, 0);
+    return wpe == 8 ? Q4F_V(2, 8) : Q4F_V(2, 0);
+#undef Q4F_V
+}
+bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                 const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
+    static const int on = q4e_env("STRATA_Q4E", 1), rg = q4e_env("STRATA_Q4E_RG", 4), rd_env = q4e_env("STRATA_Q4E_RD", -1),
+                     lx = q4e_env("STRATA_Q4E_LX", 1), ts = q4e_env("STRATA_Q4E_TS", 1), min_cap = q4e_env("STRATA_Q4E_MIN", 32);
+    static const int q4f = q4e_env("STRATA_Q4F", 1), q4f_blocks = q4e_env("STRATA_Q4F_BLOCKS", 384),
+                     q4f_max = q4e_env("STRATA_Q4F_MAX", 64), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1);
+    // decode / verify windows (cap = T x 8 <= 64): mostly one entry per group, where the one launch wins; prompt chunks
+    // (several entries a group) keep the three launches
+    if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
+        (L.gu_type == 12 || L.gu_type == 13 || (L.gu_type == 23 && q4f_iq)) && (L.d_type == 13 || L.d_type == 14)) {
+        bool ok;
+        if (L.gu_type == 23) ok = L.d_type == 13 ? q4f_launch<23, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+                                                 : q4f_launch<23, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 12) ok = L.d_type == 13 ? q4f_launch<12, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+                                                 : q4f_launch<12, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else ok = L.d_type == 13 ? q4f_launch<13, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+                                 : q4f_launch<13, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        if (ok) return true;
+    }
+    if (!on || cap_groups < min_cap || L.n_embd != 2048 || L.n_ff != 512 || L.had_block > 0 || L.tail_off != 0) return false;
+    const int rd = rd_env >= 0 ? rd_env : (L.d_type == 13 ? 8 : 4);   // bench (31 groups, 2 entries each): Q5_K 8, Q6_K 4
+    if (!(L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23) || !(L.d_type == 13 || L.d_type == 14)) return false;
+    if (L.gu_type == 23) {
+        const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) cap_groups);
+        launch_gu<23>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else {
+#define Q4E_GU(TG) \
+        if (lx && ts) q4e_gu_rg<TG, true, true>(rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up); \
+        else if (lx) q4e_gu_rg<TG, true, false>(rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up); \
+        else if (ts) q4e_gu_rg<TG, false, true>(rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up); \
+        else q4e_gu_rg<TG, false, false>(rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
+        if (L.gu_type == 12) { Q4E_GU(12) } else { Q4E_GU(13) }
+#undef Q4E_GU
+    }
+    s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
+    const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
+    if (rd <= 0) {
+        if (L.d_type == 13) launch_down<13>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else launch_down<14>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        return true;
+    }
+#define Q4E_D(TD) \
+    if (lx && ts) q4e_down_rd<TD, true, true>(rd, gd, L, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out); \
+    else if (lx) q4e_down_rd<TD, true, false>(rd, gd, L, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out); \
+    else if (ts) q4e_down_rd<TD, false, true>(rd, gd, L, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out); \
+    else q4e_down_rd<TD, false, false>(rd, gd, L, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+    if (L.d_type == 13) { Q4E_D(13) } else { Q4E_D(14) }
+#undef Q4E_D
+    return true;
+}
+#endif
+
 // ---- EXPDEC launch: knobs, shapes, rows per block
 int env_int_or(const char* name, int dflt) {
     const char* v = std::getenv(name);
@@ -4235,7 +5083,7 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 
 namespace {
 __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
-                                  const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) {
+                                  const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) { STRATA_KACQ();
     const int t = blockIdx.y;
     const int64_t b = blockIdx.x;
     const uint8_t* row = table + (size_t) tokens[t] * row_bytes;
@@ -5094,6 +5942,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped (v2)");
         return;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (q4e_grouped(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out,
+                    (long long) cap_entries * L.n_ff)) {
+        check("native_expert_grouped (q4e)");
+        return;
+    }
+#endif
     // stream B: UD-Q4_K_XL's Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down (see S27 above)
     // MODEL-UPDATE: on by default on gfx12 (every output the old kernels' bits; R9700, UD-Q4_K_XL decode, 5 interleaved
     // pairs: story +1.2% 5/5, code +0.8% 5/5, after 6K +0.2% 4/5); STRATA_EXPERT_V2K=0 turns it off, =1 turns it on

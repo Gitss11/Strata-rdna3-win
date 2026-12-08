@@ -21,6 +21,7 @@
 
 #include "strata/platform/memory.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/l3_prefetch.hpp"   // [claude] c2ship-20261203: the L3 prefetch auto-enable decision
 #include "strata/core/nv_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
@@ -29,6 +30,7 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -49,6 +51,8 @@
 #include "strata/core/weights.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/cpu/expert.hpp"
+#include "strata/program/planner_c.hpp"   // [claude] planner rev 5 shadow
+#include "strata/program/probe_restore.hpp"   // [claude] q4r1: the start reads leave no decode state
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -75,6 +79,7 @@
 #include "strata/core/mtp.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
@@ -90,6 +95,7 @@
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/prefill_plan.hpp"
+#include "strata/program/segment_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -117,6 +123,7 @@
 #include <unistd.h>
 #include <cerrno>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
 #include <sys/sysmacros.h>
 #endif
@@ -132,6 +139,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <algorithm>
 #include <memory>
 #include <iostream>
+#include <fcntl.h>   // [claude] planner rev 5 apply: open(/dev/null)
 #include <functional>
 #include <future>
 #include <thread>
@@ -155,6 +163,9 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <stdexcept>
 #include <string>
 #include <set>
+#include "strata/program/planner_rows.hpp"
+#include "strata/program/tp_deal.hpp"
+#include "strata/core/trace_clock.hpp"
 #include <vector>
 
 
@@ -196,57 +207,204 @@ bool refill_order_prompt() {
     }();
     return v;
 }
-// the DP plan's chunk for a segment of n tokens (Prefill::run_dp: an even number of balanced chunks, multiples of 256)
-int64_t dp_step_for(int64_t n, int64_t cap) {
-    int64_t k = std::max<int64_t>(2, (n + cap - 1) / cap);
-    if (k & 1) ++k;
-    return ((n + k - 1) / k + 255) / 256 * 256;
+// [claude] planner step 1 (results/planner-20261112): today's thresholds, parsed once exactly as the helpers below parsed
+// them before; the rules themselves live in include/strata/program/segment_plan.hpp (one place, CPU-tested)
+strata::program::segment_plan::Thresholds legacy_base_thresholds() {
+    static const strata::program::segment_plan::Thresholds t = [] {
+        strata::program::segment_plan::Thresholds t;
+        auto env = [](const char* k) { return std::getenv(k); };
+        t.tp_on = strata::prefill::Prefill::tp_prefill_env();
+        if (const char* e = env("STRATA_TP_PREFILL_MIN")) t.tp_lo = std::max<int64_t>(1024, std::atoll(e));
+        if (const char* e = env("STRATA_TP_PREFILL_MAX")) t.tp_hi = std::atoll(e);
+        if (const char* e = env("STRATA_TP_PREFILL_CHUNK")) t.tp_chunk = std::max<int64_t>(1024, std::atoll(e));
+        t.dp_min = dp_min_tokens();
+        t.pipe_chunk = dp_pipe_chunk();
+        if (const char* e = env("STRATA_PIPE_HALF_MIN")) t.pipe_half_min = std::max<int64_t>(2048, std::atoll(e));
+        if (const char* e = env("STRATA_PIPE_HALF_MAX")) t.pipe_half_max = std::atoll(e);
+        { const char* e = env("STRATA_PREFILL_EQUAL"); t.equal = e != nullptr && e[0] == '1'; }
+        if (const char* v = env("STRATA_PREFILL_EQUAL_TAIL_MAX")) t.equal_tail_max = (int64_t) std::atoll(v);
+        if (const char* v = env("STRATA_REFILL_HEAD")) t.head = (int64_t) std::max(0, std::atoi(v));
+        { const char* v = env("STRATA_REFILL_HEAD_DP"); t.head_dp = v != nullptr && std::atoi(v) != 0; }
+        if (const char* v = env("STRATA_REFILL_HEAD_MIN")) t.head_min = (int64_t) std::max(0, std::atoi(v));
+        if (const char* v = env("STRATA_REFILL_HEAD2")) t.head2 = (int64_t) std::max(0, std::atoi(v));
+        if (const char* v = env("STRATA_REFILL_HEAD2_MIN")) t.head2_min = (int64_t) std::max(0, std::atoi(v));
+        if (const char* v = env("STRATA_REFILL_HEAD_BIG")) t.head_big = (int64_t) std::max(0, std::atoi(v));
+        if (const char* v = env("STRATA_REFILL_HEAD_BIG_CHUNK")) t.head_big_chunk = (int64_t) std::max(0, std::atoi(v));
+        if (const char* v = env("STRATA_REFILL_HEAD_TP_KEEP")) t.head_tp_keep = (int64_t) std::max(0, std::atoi(v));
+        if (const char* v = env("STRATA_REFILL_HEAD_TP_MIN")) t.head_tp_min = (int64_t) std::max(0, std::atoi(v));
+        return t;
+    }();
+    return t;
 }
+// [claude] planner step 1b: the thresholds in force for the request now - today's (legacy_base_thresholds) unless the
+// request forces a plan through its per-request switches (strata_tune env PLAN_*; request_switches.hpp, request-only)
+strata::program::segment_plan::Thresholds& thresholds_now() {
+    static strata::program::segment_plan::Thresholds t = legacy_base_thresholds();
+    return t;
+}
+const strata::program::segment_plan::Thresholds& legacy_thresholds() { return thresholds_now(); }
+#if __has_include("strata/core/geometry_selected.hpp")
+}  // namespace
+#include "strata/kernels/kv_stream.hpp"   // [claude] q4pf3: kv_ring_table (the TP sessions' identity page tables)
+namespace {
+// [claude] q4pf3: the DP link on resident K/V (generate: dp_on) - TP prefill only: the DP read is never planned, and TP
+// takes segments up to the context (a longer one has no DP read to fall to)
+bool g_dp_resident = false;
+int64_t g_dp_resident_ctx = 0;
+void dp_resident_thresholds(strata::program::segment_plan::Thresholds& t) {
+    if (!g_dp_resident) return;
+    t.dp_min = std::numeric_limits<int64_t>::max();
+    t.tp_hi = std::max<int64_t>(t.tp_hi, g_dp_resident_ctx);
+}
+#endif
+// at every GEN/GENI after reqsw::apply_request: the request's forced plan values (none: today's), and the staged threshold
+// and walk limit the prompt kernels take for this request's parts (Prefill::set_part_stream_min / set_part_walk_max)
+bool g_plan_forced = false;   // the request running now forced a plan (for the plan log line)
+// [claude] planner rev 5 (review 10): option C in SHADOW - derived at start-up / from the canned start reads, logged, never applied
+struct PlannerShadow {
+    bool on = false, done = false, probe = false;
+    strata::program::planner_c::Pack pack;
+    strata::program::planner_c::Facts facts;
+    std::vector<double> reads;
+    std::string key, cache_path;
+    int64_t configured = 0;
+    bool apply = false, self_probe = false;   // --planner: apply the limit; the engine issued its own start reads
+    int probe_requests = 0, saved_stdout = -1;
+    std::string ready_line;                   // READY waits until the start reads are done
+    std::function<void()> finalize;           // derive (if not yet), apply, restore stdout, print READY
+    std::function<void()> restore;            // [claude] q4r1: put the decode state back to what it was before the start reads
+    std::function<void()> after_apply;        // [claude] planner9: the start-up loan sized again for the limit just applied
+    // review 14 F4: the probe phase is structural - the injected lines still queued (counted where next_line pops them), whether
+    // the line running now is one of them (the fence), and a deadline past which finalize runs with what was counted
+    int probes_queued = 0;
+    bool own_line = false, timed_out = false;
+    std::chrono::steady_clock::time_point deadline{};
+    // review 14 F2/F6: --planner's start-up state for the outcome line
+    bool eligible = false, pack_ok = false;   // a one-card load the planner applies to; a pack that loaded, validated and fits
+    std::string why_off;                      // why not (eligible false, or no pack)
+    // the derived-X cache (coordinator scope addition): PACK.txt.x-cache, keyed by the shadow key + free VRAM after load
+    int64_t free_mib = -1;                    // VRAM free with everything loaded (the serve print), -1 unknown
+    std::string xcache_path, xcache_key, cache_note;
+    std::string pci;                          // review 15 S1: the card's PCI id (the cache file is per table and card)
+    std::string args_env;                     // review 16 S8: the key's args_env hash (16 hex): the cache file is per table, card AND variant
+    strata::program::planner_c::Bracket bracket;   // review 16 D8: the bracket of this load's 8 reads (off: a hit, or no X from the median)
+    long long vm0[2] = {-1, -1};              // review 16 S9: /proc/vmstat pswpin, pgmajfault when the probes were queued
+    bool m1_settled = false;                  // review 17c D11: the link probe's last three passes agreed (else no cache record is written)
+};
+PlannerShadow g_shadow;
+// [claude] mainmerge-20261201: the --planner table held two-card rows (applied before the option loop): not the one-card planner's table
+bool g_planner_two_card = false;
+// [claude] planner rev 5 apply (review 14 F2/F6): the ONE outcome line of every --planner start, printed before READY.  Not eligible
+// (two cards, --batch, no expert source, no one-card prompt path): nothing is set, "NOT APPLIED (why), limit N in force".  Eligible:
+// apply_limit's four levels (p: the pack when it is valid, else nullptr; r: the rule's result, or why there is none), the limit is set
+// and READ BACK - the line says the limit in force, and NOT APPLIED with a warning when the engine did not take it.
+void planner_report(const strata::program::planner_c::Pack* p, const strata::program::planner_c::Result& r) {
+    namespace PC = strata::program::planner_c;
+    using strata::prefill::Prefill;
+    if (!g_shadow.eligible) {   // (nothing is set)
+        std::fprintf(stderr, "strata planner: NOT APPLIED (%s), limit %lld in force\n",
+                     g_shadow.why_off.empty() ? "this load has no one-card prompt path" : g_shadow.why_off.c_str(),
+                     (long long) Prefill::legacy_stream_min_tokens());
+        return;
+    }
+    const bool key = std::getenv("STRATA_PREFILL_CPU_SHARE_MAX") != nullptr;
+    int level = 0; std::string note;
+    const PC::Bracket* br = g_shadow.bracket.on ? &g_shadow.bracket : nullptr;   // review 16: set only after a derivation from 8 reads
+    const int64_t lim = PC::apply_limit(p, g_shadow.facts, &r, key ? g_shadow.configured : -1, g_shadow.configured, level, note, br);
+    Prefill::set_derived_stream_min(lim);
+    if (g_shadow.after_apply) g_shadow.after_apply();   // [claude] planner9: the start-up loan at the applied limit (prints first)
+    const int64_t now = Prefill::legacy_stream_min_tokens();
+    char tail[512];
+    std::snprintf(tail, sizeof tail, "(level %d: %s) | X %lld configured %lld%s | crossings %lld %lld %lld ratio %.4f add %.1f ms start %.1f ms reads %d/%d%s%s",
+                  level, note.c_str(), (long long) (g_shadow.bracket.on ? g_shadow.bracket.X : r.X), (long long) g_shadow.configured, key ? "" : " (key absent)",
+                  (long long) r.crossing[0], (long long) r.crossing[1], (long long) r.crossing[2], r.ratio, r.add_ms, r.start_ms,
+                  (int) g_shadow.reads.size(), g_shadow.probe_requests, r.why.empty() || note.find(r.why) != std::string::npos ? "" : " | ",
+                  r.why.empty() || note.find(r.why) != std::string::npos ? "" : r.why.c_str());
+    std::string t = tail;
+    if (br) {   // review 16 S9: what the decision used - the three X values, the 2nd-smallest read, the bracketed X (= the X above)
+        char bt[320];
+        std::snprintf(bt, sizeof bt, " | bracket X_med %lld X_lo %lld X_ref %lld -> X %lld (%s; 2nd-smallest %.1f ms, reference %.2f ms)%s%s",
+                      (long long) br->X_med, (long long) br->X_lo, (long long) br->X_ref, (long long) br->X, br->closed() ? "closed" : "OPEN",
+                      br->s_lo, br->s_ref, br->note.empty() ? "" : ": ", br->note.c_str());
+        t += bt;
+    }
+    if (!g_shadow.cache_note.empty()) t += " | " + g_shadow.cache_note;
+    if (p == nullptr && now == lim) {   // no valid pack: the fallback limit, not the planner's (review 15 S2: the reason once)
+        std::snprintf(tail, sizeof tail, "(level %d) | configured %lld%s", level, (long long) g_shadow.configured, key ? "" : " (key absent)");
+        std::fprintf(stderr, "strata planner: NOT APPLIED (%s), limit %lld in force %s\n",
+                     g_shadow.why_off.empty() ? "no valid pack" : g_shadow.why_off.c_str(), (long long) now, tail);
+    } else if (now == lim) {   // review 15 S2: KEPT when nothing was derived and the configured limit stays
+        std::fprintf(stderr, "strata planner: %s staged limit %lld %s\n", level == 1 && !r.derived ? "KEPT" : "APPLIED", (long long) lim, t.c_str());
+    } else {
+        const char* why = std::getenv("STRATA_PREFILL_STREAM_MIN") ? "STRATA_PREFILL_STREAM_MIN is set" : "the CPU share is off";
+        std::fprintf(stderr, "strata planner: NOT APPLIED (WARNING: the engine kept its limit: %s; wanted %lld), limit %lld in force %s\n",
+                     why, (long long) lim, (long long) now, t.c_str());
+    }
+}
+// [claude] planner step 2b (review 4 A2): the PLAN_* switches are honoured only by an engine the calibration tool started
+// with --calibration-plans (a CLI flag, never an environment variable), never under --batch slots (a slot read keeps the
+// last GEN's switches), and PLAN_STAGED_MAX never on a layer split (not audited there).  Forced values are clamped and
+// checked: the staged threshold and the walk limit at least 1024 (the key's floor; below ~1000 tokens other kernels run)
+// and at most the start-up chunk, on the 256 grid or one past it (an exclusive bound); anything else rejects the
+// request's whole plan and says so on one line.
+bool apply_plan_switches(bool allowed, int64_t cap, bool batch, bool split) {
+    namespace R = strata::core::reqsw;
+    strata::program::segment_plan::Thresholds t = legacy_base_thresholds();
+    int64_t tp_min = R::get_i64(R::PLAN_TP_MIN), tp_max = R::get_i64(R::PLAN_TP_MAX), dp_min = R::get_i64(R::PLAN_DP_MIN);
+    int64_t tail = R::get_i64(R::PLAN_TAIL_MAX), staged = R::get_i64(R::PLAN_STAGED_MAX), walk = R::get_i64(R::PLAN_WALK_MAX);
+    const bool asked = tp_min >= 0 || tp_max >= 0 || dp_min >= 0 || tail >= 0 || staged >= 0 || walk >= 0;
+    std::string why;
+    auto grid_ok = [](int64_t v) { return v % 256 == 0 || v % 256 == 1; };
+    if (asked) {
+        if (!allowed) why = "this engine was not started with --calibration-plans";
+        else if (batch) why = "batch slots are configured (a slot read would keep the forced plan)";
+        else if (staged >= 0 && split) why = "PLAN_STAGED_MAX is not supported on a layer split";
+        else if (staged >= 0 && (staged < 1024 || staged > cap + 1 || !grid_ok(staged))) why = "PLAN_STAGED_MAX outside [1024, start-up chunk + 1] or off the 256 grid";
+        else if (walk >= 0 && (walk < 1024 || walk > cap || !grid_ok(walk))) why = "PLAN_WALK_MAX outside [1024, start-up chunk] or off the 256 grid";
+        else if (tp_min >= 0 && (tp_min < 1024 || !grid_ok(tp_min))) why = "PLAN_TP_MIN below 1024 or off the 256 grid";
+        else if ((tp_max >= 0 && !grid_ok(tp_max)) || (dp_min >= 0 && !grid_ok(dp_min))) why = "PLAN_TP_MAX / PLAN_DP_MIN off the 256 grid";
+        if (!why.empty()) {
+            std::fprintf(stderr, "strata plan: forced plan REJECTED (%s): this request runs today's plan\n", why.c_str());
+            tp_min = tp_max = dp_min = tail = staged = walk = -1;
+        }
+    }
+    if (tp_min >= 0) t.tp_lo = std::max<int64_t>(1024, tp_min);     // (the env floors, as legacy_base_thresholds)
+    if (tp_max >= 0) t.tp_hi = tp_max;
+    if (dp_min >= 0) t.dp_min = std::max<int64_t>(2 * strata::program::segment_plan::kDpMinLast, dp_min);
+    if (tail >= 0) t.equal_tail_max = tail;
+#if __has_include("strata/core/geometry_selected.hpp")
+    dp_resident_thresholds(t);
+#endif
+    thresholds_now() = t;
+    strata::prefill::Prefill::set_part_stream_min(staged > 0 ? staged : 0);
+    strata::prefill::Prefill::set_part_walk_max(walk > 0 ? walk : 0);
+    g_plan_forced = tp_min >= 0 || tp_max >= 0 || dp_min >= 0 || tail >= 0 || staged > 0 || walk > 0;
+    return g_plan_forced;
+}
+// the DP plan's chunk for a segment of n tokens (Prefill::run_dp: an even number of balanced chunks, multiples of 256)
+int64_t dp_step_for(int64_t n, int64_t cap) { return strata::program::segment_plan::dp_step_for(n, cap); }
 // the shortest last chunk Prefill::run_dp takes: the drafter's window (--mtp-window 4096) and 64 positions before it,
 // on the 256 grid
-constexpr int64_t kDpMinLast = 4224;
+constexpr int64_t kDpMinLast = strata::program::segment_plan::kDpMinLast;
 // a segment the DP plan takes (two or more balanced chunks, the last of at least kDpMinLast tokens); a shorter one is
 // read by the layer pipeline and must lend the pipeline's chunk, not the DP step (8K prompts lent two 4096-token
 // chunks, then the pipeline read them in those: every expert a card does not hold streamed twice, Q4 dual 1406 tok/s
 // against 1867 in one chunk)
 // (the last chunk is what remains after the full steps: 8441 tokens plan 4352 + 4089, refused)
-bool dp_takes(int64_t n, int64_t cap) {
-    if (n < dp_min_tokens()) return false;
-    const int64_t step = dp_step_for(n, cap);
-    const int64_t full = (n + step - 1) / step;
-    return full >= 2 && n - (full - 1) * step >= kDpMinLast;
-}
+bool dp_takes(int64_t n, int64_t cap) { return strata::program::segment_plan::dp_takes(n, cap, legacy_thresholds()); }
 // [claude] TP prefill (STRATA_TP_PREFILL=1, Prefill::run_tp): segments of STRATA_TP_PREFILL_MIN (4096) ..
 // STRATA_TP_PREFILL_MAX (32768) tokens read on both GPUs, every layer, in balanced chunks of at most
 // STRATA_TP_PREFILL_CHUNK (16384) tokens; it needs the DP path's link and sessions (STRATA_DP_PREFILL=1)
-bool tpp_takes(int64_t n) {
-    static const bool on = strata::prefill::Prefill::tp_prefill_env();
-    static const int64_t lo = [] { const char* e = std::getenv("STRATA_TP_PREFILL_MIN"); return e ? std::max<int64_t>(1024, std::atoll(e)) : (int64_t) 4096; }();
-    static const int64_t hi = [] { const char* e = std::getenv("STRATA_TP_PREFILL_MAX"); return e ? std::atoll(e) : (int64_t) 32768; }();
-    return on && n >= lo && n <= hi;
-}
-int64_t tpp_chunk_for(int64_t n, int64_t cap) {
-    static const int64_t c = [] { const char* e = std::getenv("STRATA_TP_PREFILL_CHUNK"); return e ? std::max<int64_t>(1024, std::atoll(e)) : (int64_t) 16384; }();
-    const int64_t C = std::min(cap, c);
-    const int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
-    return std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
-}
+bool tpp_takes(int64_t n) { return strata::program::segment_plan::tpp_takes(n, legacy_thresholds()); }
+int64_t tpp_chunk_for(int64_t n, int64_t cap) { return strata::program::segment_plan::tpp_chunk_for(n, cap, legacy_thresholds()); }
 // the head read_part reads on the layer pipeline before DP: up to the next K/V block boundary from a0
-int64_t dp_head(int64_t a0) {
-    const int64_t blk = strata::kernels::qsa_real_shapes().idx_block;
-    return (blk - a0 % blk) % blk;
-}
+int64_t dp_head(int64_t a0) { return strata::program::segment_plan::dp_head(a0, strata::kernels::qsa_real_shapes().idx_block); }
 // the layer pipeline's chunk for a segment of n tokens below the DP path: STRATA_PIPE_HALF_MIN..STRATA_PIPE_HALF_MAX
 // (default 2048..0: off) reads a segment of that many tokens in two equal halves on the 256 grid, so both cards stream
 // and compute at once instead of one after the other; the others take STRATA_DP_PIPE_CHUNK.  Which sizes pay depends on
 // the pack (2x RX 7900 XTX, prompt tok/s, one chunk -> halves): Q4_K_XL 4K 1027 -> 1183 but 8K 1867 -> 1406;
 // IQ3 4K 2243 -> 1908 but 8K 2891 -> 3050; IQ4 4K 1637 -> 1573 - so the presets set the range per pack
-int64_t pipe_chunk_for(int64_t n) {
-    static const int64_t half_min = [] { const char* e = std::getenv("STRATA_PIPE_HALF_MIN"); return e ? std::max<int64_t>(2048, std::atoll(e)) : (int64_t) 2048; }();
-    static const int64_t half_max = [] { const char* e = std::getenv("STRATA_PIPE_HALF_MAX"); return e ? std::atoll(e) : (int64_t) 0; }();
-    if (n >= half_min && n <= half_max) return ((n + 1) / 2 + 255) / 256 * 256;
-    return dp_pipe_chunk();
-}
+int64_t pipe_chunk_for(int64_t n) { return strata::program::segment_plan::pipe_chunk_for(n, legacy_thresholds()); }
 }  // namespace
 
 namespace {
@@ -316,6 +474,17 @@ bool ckpt_threads_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_CKPT_THREADS");
         return v && v[0] != '0';
+    }();
+    return on;
+}
+// STRATA_TEST_CKPT_EAGER=0 (tests only; read once; default on): no checkpoint copy setup at load (d, exitfix-20261121), so
+// the first save and the first restore make their staging area, helper, bounce buffers and streams on first use exactly as
+// before (headp1).  The gate's lazy arm, which gives the 2nd request's restore split on the same binary (review-fable-impl
+// required change 1).
+bool ckpt_eager_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TEST_CKPT_EAGER");
+        return !(v && v[0] == '0');
     }();
     return on;
 }
@@ -439,6 +608,98 @@ bool refill_blocking() {
 }
 
 using Clock = std::chrono::steady_clock;
+
+#if defined(STRATA_HAVE_DFLASH2)
+// [claude] df2q4 TP: the prompt's DFlash2 taps when two prompt paths each tap part of a row (a layer split's stages: each its own
+// layers' taps, Prefill::set_tap_partial) or whole rows on either card (the DP read's chunks).  The rows are put together in pinned
+// host memory by position (from `first`: the last 2048 prompt rows at most), and every row whose taps have all come is handed to the
+// drafter on its own card, kPiece rows at a time.  Calls come from the stages' threads: one at a time.
+struct Df2TapCollector {
+    static constexpr int64_t kCap = 2048, kPiece = 64;
+    std::mutex mu;
+    float* host = nullptr;   // [kCap][nt][N]
+    float* dev = nullptr;    // the drafter's card: [kPiece][nt][N]
+    int nt = 0, dev_id = -1;
+    int64_t N = 0, first = 0;
+    std::vector<uint32_t> have;
+    std::vector<uint8_t> fed;
+    std::vector<float> scratch;
+    using Feed = std::function<bool(const float* taps_dev, int64_t rows, int64_t pos0, std::string& err)>;
+    bool init(int n_taps, int64_t n_embd, int device, std::string& err) {
+        if (host != nullptr) return true;
+        if (n_taps < 1 || n_taps > 31) { err = "dflash2 TP taps: tap count"; return false; }
+        nt = n_taps; N = n_embd; dev_id = device;
+        const size_t row = (size_t) nt * (size_t) N * 4;
+        if (cudaHostAlloc((void**) &host, (size_t) kCap * row, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError(); host = nullptr; err = "dflash2 TP taps: pinned host staging"; return false;
+        }
+        const strata::core::OnDevice on(dev_id);
+        if (cudaMalloc((void**) &dev, (size_t) kPiece * row) != cudaSuccess) {
+            (void) cudaGetLastError(); dev = nullptr; err = "dflash2 TP taps: the drafter card's staging does not fit"; return false;
+        }
+        have.assign((size_t) kCap, 0u);
+        fed.assign((size_t) kCap, 0);
+        return true;
+    }
+    void begin(int64_t first_pos) {
+        std::lock_guard<std::mutex> lk(mu);
+        first = first_pos;
+        std::fill(have.begin(), have.end(), 0u);
+        std::fill(fed.begin(), fed.end(), (uint8_t) 0);
+    }
+    // `taps` [rows][nt][N] on the caller's card (its stream synchronized), the taps of `mask` valid, for positions pos0 ...
+    bool add(const float* taps, uint32_t mask, int64_t rows, int64_t pos0, const Feed& feed, std::string& err) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (host == nullptr) { err = "dflash2 TP taps: not set up"; return false; }
+        const uint32_t full = (1u << nt) - 1u;
+        mask &= full;
+        if (mask == 0 || rows <= 0) return true;
+        int64_t r0 = pos0 - first;
+        if (r0 < 0) { taps += (size_t) (-r0) * (size_t) nt * (size_t) N; rows += r0; r0 = 0; }   // rows outside the window are not kept
+        rows = std::min<int64_t>(rows, kCap - r0);
+        if (rows <= 0) return true;
+        const size_t pitch = (size_t) nt * (size_t) N * 4;
+        if (mask == full) {   // whole rows (a read of every layer): straight into place
+            if (cudaMemcpy(host + (size_t) r0 * (size_t) nt * (size_t) N, taps, (size_t) rows * pitch, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = std::string("dflash2 TP taps: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else {   // a stage's own taps: the rows once, then its slots
+            scratch.resize((size_t) rows * (size_t) nt * (size_t) N);
+            if (cudaMemcpy(scratch.data(), taps, (size_t) rows * pitch, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = std::string("dflash2 TP taps: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            for (int64_t i = 0; i < rows; ++i)
+                for (int s = 0; s < nt; ++s)
+                    if ((mask >> s) & 1u)
+                        std::memcpy(host + ((size_t) (r0 + i) * nt + (size_t) s) * (size_t) N,
+                                    scratch.data() + ((size_t) i * nt + (size_t) s) * (size_t) N, (size_t) N * 4);
+        }
+        for (int64_t i = r0; i < r0 + rows; ++i) have[(size_t) i] |= mask;
+        for (int64_t i = r0; i < r0 + rows;) {
+            if (have[(size_t) i] != full || fed[(size_t) i]) { ++i; continue; }
+            int64_t j = i;
+            while (j < r0 + rows && j - i < kPiece && have[(size_t) j] == full && !fed[(size_t) j]) ++j;
+            {
+                const strata::core::OnDevice on(dev_id);
+                if (cudaMemcpy(dev, host + (size_t) i * (size_t) nt * (size_t) N, (size_t) (j - i) * pitch, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = std::string("dflash2 TP taps: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            if (!feed(dev, j - i, first + i, err)) return false;
+            for (int64_t k = i; k < j; ++k) fed[(size_t) k] = 1;
+            i = j;
+        }
+        return true;
+    }
+    ~Df2TapCollector() {
+        if (host != nullptr) cudaFreeHost(host);
+        if (dev != nullptr) cudaFree(dev);
+    }
+};
+#endif
 
 // --pipeline-windows: every STRATA_PIPELINE_* test and tuning variable (THETA, FORCE_MISS, SWITCH, LOG, TRACE, DOOM_SKIP,
 // LOOKUP_PON, PRESTAGE, AGREE, SNAP_OVERLAP, SPEC_DEPTH) is read only with STRATA_PIPELINE_DEBUG=1; without it the
@@ -604,6 +865,9 @@ struct Options {
     /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
     /// publishes exactly this much to pinned memory.
     std::string dump_routing;
+    std::string dump_prompt_counts;   // [claude] planner rev 5: --dump-prompt-counts PATH (developer)
+    std::string planner_shadow;       // [claude] planner rev 5: --planner-shadow PACK.txt (developer; with --calibration-plans)
+    std::string planner;              // [claude] planner rev 5 apply: --planner PACK.txt (the engine reads its own start reads and APPLIES the limit)
     bool no_capture = false;          // run the layers directly instead of replaying graphs
     bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
     bool sync_every_layer = false;
@@ -863,6 +1127,8 @@ struct Options {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = 64;
+    /// [claude] planner step 2b: --calibration-plans: honour a request's PLAN_* switches (the calibration tool's engines only)
+    bool calibration_plans = false;
     bool prefill_head_alias = false;   // lend the native output head's VRAM to prompt buffers between request phases
     /// --pipeline-windows N (--serve, a layer split on exactly two GPUs; opt-in): 1 = a prompt's short reads through
     /// the verify windows run with the stages overlapped (stage 0 reads window K+1 while stage 1 reads window K);
@@ -896,6 +1162,14 @@ struct Options {
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which stays loaded as the fallback.  Needs --mtp, --spec and a native pack; a missing pack falls back to the MTP.
     std::string draft, draft_model;
+    /// --draft-tap output|block-input (with --draft dflash2; CUDA / HIP; upstream bd90b8c52): which tensor of each target layer the pack reads
+    /// (core/tap_plan.hpp).  output (the default) is the layer's completed output, the mean of the hc streams - every Flash-Next pack.  block-input is
+    /// the NEXT layer's input, after its hyper-connection mix and per-stream norm and before attention - the RadixArk/Qwen4-DFlash2 and SGLang taps.
+    bool draft_tap_block = false;
+    /// [claude] df2q4: --draft-fallback mtp|none (with --draft dflash2).  mtp (the default here): the MTP layer stays loaded as the fallback, as
+    /// before.  none (upstream's server sends it): the MTP layer is not loaded, DFlash2 is the only drafter and its draft vocabulary comes from
+    /// --mtp-draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin; no file: the whole head); a DFlash2 that cannot start ends the start.
+    std::string draft_fallback = "mtp";
     double draft_conf = 0.0;   ///< --draft-conf P: with --draft dflash2 the window ends where the product of the selector's probabilities falls below P (replaces --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
@@ -988,6 +1262,11 @@ void usage() {
                  "  --dump-layers PATH   write R after EVERY layer, per position: the C1 bisection ladder\n"
                  "  --dump-halves PATH   write both halves' block_out and inject per layer: the half bisection\n"
                  "  --dump-routing PATH  write the routed expert ids and weights per layer per position (P0.S8)\n"
+                 "  --dump-prompt-counts PATH  (developer) append each staged prompt chunk's per-expert routed-token counts per layer\n"
+                 "  --planner-shadow PACK.txt  (developer, needs --calibration-plans) derive option C's one-card staged limit and LOG it;\n"
+                 "                    the plan is never changed\n"
+                 "  --planner PACK.txt  one card: read the pack's canned start prompts before READY (no trace in the caches) and APPLY\n"
+                 "                    the derived staged limit (key present: max(configured, X); absent: X; no X: the pack's value)\n"
                  "  --no-capture         run the layers directly instead of replaying graphs\n"
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
@@ -1055,6 +1334,11 @@ void usage() {
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and keeps the MTP layer loaded as the fallback (opt-in, Flash-Next, CUDA / HIP)\n"
+                 "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default output: the layer's completed output, the\n"
+                 "                       mean of the hc streams, the Flash-Next packs; block-input: the next layer's input after its hyper-connection mix\n"
+                 "                       and per-stream norm, before attention - the RadixArk/Qwen4-DFlash2 tap) (CUDA / HIP)\n"
+                 "  --draft-fallback mtp|none  with --draft dflash2 (default mtp): none = the MTP layer is not loaded, DFlash2 is the only drafter;\n"
+                 "                       it needs --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin) for its draft vocabulary\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0 = --spec-min-p)\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 5 on Strix Halo / iGPU, --spec as given elsewhere)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
@@ -1860,6 +2144,8 @@ public:
     bool on() const { return on_; }
     void give(ConvCheckpoint&& c) {
         if (!on_ || c.gdn.empty()) return;
+        // S (crashfix-20261117): only storage no parked copy shares is reused (copy-on-write would keep others safe anyway)
+        if (!c.gdn.unique() || !c.ple.unique() || !c.tails.unique() || !c.dead.unique() || !c.block_pos.unique()) return;
         clear_marks(c);
         std::lock_guard<std::mutex> lk(mu_);
         if (free_.size() < cap_) free_.push_back(std::move(c));
@@ -2374,10 +2660,23 @@ static void prime_hw_queues() {
         return;
 #else
         cudaDeviceProp prop{};
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4work-20261207: the q4_lite build primes gfx1100 (7900 XTX) too, with "nnn" (below).  Unprimed, its
+        // compute stream and the expert staging stream share a pipe in every start measured.  strata_bench 1 GPU Qwen4,
+        // both cards held, 2 rounds: 16K prompt 6,639 -> 6,952 tok/s (+4.7 %) with chat / agent decode unchanged
+        // (257.0 -> 256.6, 232.8 -> 232.7); "nn" and "h" gave the same prompt gain but cost decode 1-2.6 % (chat
+        // 257.6 -> 250.9), "n" no gain.  GPU_MAX_HW_QUEUES=3: "nn" (three would take every queue).
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
+            !(strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName) || strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1100"))) {
+            (void) cudaGetLastError();
+            return;
+        }
+#else
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
             (void) cudaGetLastError();
             return;
         }
+#endif
         // #3480: with the runtime capped to two hardware queues (GPU_MAX_HW_QUEUES=1 or 2, the user's own setting) the two
         // primed queues are all of them: the high-priority draft stream and the side stream share them and a 4K prompt
         // reads 39% slower (RX 9060 XT, 681-753 against 1188-1238 tok/s).  Not primed then; a spec in
@@ -2389,6 +2688,9 @@ static void prime_hw_queues() {
             return;
         }
         spec = "nn";
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1100") && !(cap != nullptr && std::atoi(cap) == 3)) spec = "nnn";
+#endif
 #endif
     }
     if (dev != 0 && cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
@@ -2423,6 +2725,41 @@ int main(int argc, char** argv) {
             const rlim_t want = (rlim_t) 8 << 30;
             rl.rlim_cur = rl.rlim_max == RLIM_INFINITY ? want : std::min<rlim_t>(want, rl.rlim_max);
             (void) setrlimit(RLIMIT_CORE, &rl);
+        }
+    }
+#endif
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    {   // #12 (2 cards): when a verify window's graph does not fit the AQL ring (ROC_AQL_QUEUE_SIZE below its 16384 default,
+        // or STRATA_VERIFY_ASYNC_LAUNCH=1), its launch blocks on a launcher thread with the ring full.  With GPU_MAX_HW_QUEUES
+        // at the card's KFD slots (8 on gfx1100) ROCr's utility queue makes 9 queues for 8 slots; the firmware then unmaps a
+        // full queue holding runnable work while the peer card spins in the TP exchange for it, and both cards wait for
+        // good (2 x XTX, trace on, ROC_AQL_QUEUE_SIZE=1024: 3/3 windows stalled at 8 queues, 0/3 at 7 -
+        // results/issue12-20261204).  Only in that case the HIP queues are capped at the slots minus one, before HIP starts.
+        // The default ring is untouched: there the launch never blocks, and 7 queues cost the TP prompt 27-31 %.
+        const char* aql = std::getenv("ROC_AQL_QUEUE_SIZE");
+        const char* al = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
+        const long long ring = aql != nullptr && *aql ? std::atoll(aql) : 0;
+        const bool blocks = (ring > 0 && ring < 16384) || (al != nullptr && (al[0] == '1' || al[0] == '2'));
+        int slots = 0;   // the smallest num_cp_queues of the GPU nodes (0: unknown)
+        for (int node = 0; blocks && node < 64; ++node) {
+            char path[96];
+            std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", node);
+            FILE* f = std::fopen(path, "r");
+            if (f == nullptr) break;
+            char key[64];
+            long long v = 0;
+            while (std::fscanf(f, "%63s %lld", key, &v) == 2)
+                if (std::strcmp(key, "num_cp_queues") == 0 && v > 0 && (slots == 0 || v < slots)) slots = (int) v;
+            std::fclose(f);
+        }
+        const char* hq = std::getenv("GPU_MAX_HW_QUEUES");
+        const long long queues = hq != nullptr && *hq ? std::atoll(hq) : 4;   // (HIP's default: 4)
+        if (blocks && slots > 1 && queues > slots - 1) {
+            const std::string cap = std::to_string(slots - 1);
+            setenv("GPU_MAX_HW_QUEUES", cap.c_str(), 1);
+            std::fprintf(stderr, "strata: GPU_MAX_HW_QUEUES %lld -> %s: verify windows launch with a full AQL ring here "
+                                 "(ROC_AQL_QUEUE_SIZE %s), and %lld queues plus the runtime's own oversubscribe the card's %d "
+                                 "slots (#12)\n", queues, cap.c_str(), aql != nullptr ? aql : "default", queues, slots);
         }
     }
 #endif
@@ -2509,6 +2846,67 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
+    // [claude] phase 3 Deploy A (results/planner-20261112/phase3, review-fable-phase3 sections 1 and 5): the --planner table's
+    // two-card threshold rows (`row2 STRATA_<KEY> <integer>`, planner_rows.hpp).  Applied here, before the option loop and
+    // before any parse site reads a key, with the arch defaults' rule: an explicit environment value wins, else the row,
+    // else the engine default.  A table holding today's values is behaviour-identical by construction.  A table that
+    // cannot be read or is refused applies nothing (one line); the environment alone decides, as before.
+    // [claude] dealb-20261201: where STRATA_TP_DEAL_BUDGET came from, for the deal's start-up line ("env" unless a row set it)
+    std::string tp_deal_budget_from = "env";
+    // [claude] c2ship-20261203: the C2a L3 prefetch's enable row (planner_c::l3_pf_line): `l3_pf M` is measured
+    // data like ref_start - the ABBA verdict "prefetching the predicted CPU experts gains decode on THIS pack and
+    // host at M blobs" (results/c2port-20261203: Q4 1-GPU yes, IQ4 1-GPU no).  Read here, at argument time, because
+    // the enable must precede the window-graph captures (the predictor's nodes are recorded inside them, so a later
+    // "off" could not remove its cost - results/c2ship-20261203/answer.md §1.2); the static gates and the precedence
+    // over STRATA_TEST_L3_PF are applied where the arch defaults are.  A refused row is reported and ignored:
+    // prefetch stays off.  load_pack keeps ignoring the line, which is what makes it invisible to older engines.
+    int planner_l3_pf = 0;
+    std::string planner_l3_pf_file;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) != "--planner") continue;
+        namespace PR = strata::program::planner_rows;
+        std::string text, err;
+        std::FILE* pf = std::fopen(argv[i + 1], "rb");
+        if (pf == nullptr) { std::fprintf(stderr, "strata planner rows: cannot read %s: no rows applied\n", argv[i + 1]); break; }
+        char pbuf[65536]; size_t pn;
+        while ((pn = std::fread(pbuf, 1, sizeof pbuf, pf)) > 0) text.append(pbuf, pn);
+        std::fclose(pf);
+        {
+            int pf_m = 0;
+            std::string lerr;
+            if (!strata::program::planner_c::l3_pf_line(text, pf_m, lerr))
+                std::fprintf(stderr, "strata l3 prefetch: %s refused (%s): the row is ignored, prefetch stays off\n",
+                             argv[i + 1], lerr.c_str());
+            else if (pf_m > 0) { planner_l3_pf = pf_m; planner_l3_pf_file = argv[i + 1]; }
+        }
+        std::vector<PR::Row> rows;
+        if (!PR::parse(text, rows, err)) {
+            std::fprintf(stderr, "strata planner rows: %s refused (%s): no rows applied, the environment alone decides\n", argv[i + 1], err.c_str());
+            break;
+        }
+        if (rows.empty()) break;   // a one-card table without two-card rows: nothing to say (the option loop gives it to the one-card planner)
+        g_planner_two_card = true;
+        const auto ap = PR::apply(rows, [](const char* k) { return (const char*) std::getenv(k); }, [](const char* k, const char* v) {
+#if defined(_WIN32)
+            _putenv_s(k, v);
+#else
+            setenv(k, v, 0);
+#endif
+        });
+        // (e) the derived chunk rows (planner_rows::derive) are listed as KEY=V(derived) and counted apart; without one the
+        // line is as before
+        std::string said; int from_table = 0, derived = 0;
+        for (const auto& a : ap) {
+            if (a.key == "STRATA_TP_DEAL_BUDGET" && a.source == "table") tp_deal_budget_from = "table";
+            said += " " + a.key.substr(7) + "=" + a.value + (a.source == "env" ? "(env)" : a.source == "derived" ? "(derived)" : "");
+            from_table += a.source == "table"; derived += a.source == "derived";
+        }
+        const size_t n_rows = ap.size() - (size_t) derived;
+        std::string dsaid = derived ? ", " + std::to_string(derived) + " derived" : std::string();
+        std::fprintf(stderr, "strata planner rows: %s: %zu two-card rows, %d from the table, %zu kept from the environment%s:%s\n", argv[i + 1],
+                     n_rows, from_table, n_rows - (size_t) from_table, dsaid.c_str(), said.c_str());
+        break;
+    }
 #if defined(STRATA_HAVE_QWEN35)
     // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
     // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file
@@ -2541,6 +2939,10 @@ int main(int argc, char** argv) {
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
+        else if (a == "--planner") {   // [claude] mainmerge-20261201: a two-card table's rows were applied before this loop (planner_rows.hpp);
+            const std::string v = next("--planner");   // a table without two-card rows is the one-card planner's (rev 5 apply, planner_c.hpp)
+            if (!g_planner_two_card) o.planner = v;
+        }
         else if (a == "--pack") o.pack = next("--pack");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
@@ -2589,6 +2991,8 @@ int main(int argc, char** argv) {
         else if (a == "--dump-layers") o.dump_layers = next("--dump-layers");
         else if (a == "--dump-halves") o.dump_halves = next("--dump-halves");
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
+        else if (a == "--dump-prompt-counts") o.dump_prompt_counts = next("--dump-prompt-counts");   // [claude] planner rev 5 (developer)
+        else if (a == "--planner-shadow") o.planner_shadow = next("--planner-shadow");   // [claude] planner rev 5 (developer)
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -2738,6 +3142,9 @@ int main(int argc, char** argv) {
         else if (a == "--tensor-parallel") {
             o.tensor_parallel = 2;
             if (i + 1 < argc && (std::string(argv[i + 1]) == "1" || std::string(argv[i + 1]) == "2")) o.tensor_parallel = std::atoi(next("--tensor-parallel"));
+            // [claude] tpq4-20261206: the TP layout (head halves, the GDN interleave) is derived from the compiled shape, so every
+            // shape takes it (the q4port gate that turned it off off Flash-Next is gone; core/tp.cpp tp_geometry refuses heads that
+            // do not divide)
         }
         else if (a == "--batch-groups") {
             const char* bgv = next("--batch-groups");
@@ -2797,6 +3204,7 @@ int main(int argc, char** argv) {
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
+        else if (a == "--calibration-plans") o.calibration_plans = true;   // [claude] planner: the tool's engines only
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
@@ -2827,6 +3235,21 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-fallback") {
+            o.draft_fallback = next("--draft-fallback");
+            if (o.draft_fallback != "mtp" && o.draft_fallback != "none") {
+                std::fprintf(stderr, "strata generate: --draft-fallback takes mtp or none\n");
+                std::exit(2);
+            }
+        }
+        else if (a == "--draft-tap") {
+            strata::core::tap_plan::Style st = strata::core::tap_plan::Style::Output;
+            if (!strata::core::tap_plan::parse_style(next("--draft-tap"), &st)) {
+                std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
+                std::exit(2);
+            }
+            o.draft_tap_block = st == strata::core::tap_plan::Style::BlockInput;
+        }
         else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
@@ -2985,6 +3408,37 @@ int main(int argc, char** argv) {
         (void) cudaGetLastError();
     }
 #endif
+    // [claude] c2ship-20261203: the C2a L3 prefetch's auto-enable decision (include/strata/core/l3_prefetch.hpp,
+    // results/c2ship-20261203/answer.md §1): explicit env > planner-table `l3_pf` row + static gates > off, said
+    // once, before the pool and the verifier exist.  It sits after BOTH arch-defaults blocks (not inside the HIP
+    // one) so every build reaches the same decision; the static gates are the ones the arch-defaults site already
+    // keys on (device count, tensor parallel) plus the pack's native marker and, at pool start, the L3 topology.
+    // Off is the state the c2port gate measured as indistinguishable from main: no predictor nodes captured, no
+    // placement, no hook.  One line either way - it is the gate evidence for "the rule kept this profile off".
+    {
+        auto& L = strata::core::l3pf();
+        const char* pf_env = std::getenv("STRATA_TEST_L3_PF");
+        if (pf_env != nullptr)
+            std::fprintf(stderr, "strata l3 prefetch: %s from the environment (test override: the auto rule and its drift guard are off)\n", pf_env);
+        else if (const char* a0 = std::getenv("STRATA_TEST_L3_PF_AUTO"); a0 != nullptr && std::string(a0) == "0")
+            std::fprintf(stderr, "strata l3 prefetch: off (STRATA_TEST_L3_PF_AUTO=0)\n");
+        else if (planner_l3_pf <= 0)
+            std::fprintf(stderr, "strata l3 prefetch: off (no l3_pf row in the planner table)\n");
+        else {
+            int ndev = 0;
+            if (cudaGetDeviceCount(&ndev) != cudaSuccess) { ndev = 0; (void) cudaGetLastError(); }
+            if (o.tensor_parallel != 0 || ndev != 1)
+                std::fprintf(stderr, "strata l3 prefetch: off (%d compute device%s%s)\n", ndev, ndev == 1 ? "" : "s",
+                             o.tensor_parallel != 0 ? ", tensor parallel" : "");
+            else if (o.pack.empty() || !std::filesystem::exists(std::filesystem::path(o.pack) / "native_experts.txt"))
+                std::fprintf(stderr, "strata l3 prefetch: off (%s has no native_experts.txt)\n", o.pack.empty() ? "no --pack" : o.pack.c_str());
+            else {
+                L.m.store(planner_l3_pf, std::memory_order_relaxed);
+                std::fprintf(stderr, "strata l3 prefetch: M=%d from %s (one card, native pack; the L3 placement topology decides at pool start)\n",
+                             planner_l3_pf, planner_l3_pf_file.c_str());
+            }
+        }
+    }
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
         // gfx1200 / gfx1201 (RDNA4, Linux): a bare `--prefill auto` may reach 16384 instead of 8192 (R9700, IQ3_S / Q2_0, 16K / 32K /
@@ -3608,7 +4062,7 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
+        const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -3633,6 +4087,17 @@ int main(int argc, char** argv) {
             (void) strata::prefill::mmq::supported(f.d_type);
 #endif
         }
+#if defined(STRATA_PREFILL_MMQ)
+        {   // [claude] mmqrule-20261201 (results/derive-20261129/cpuitems/rule-MMQ.md sec. 7, R-MMQ): the MMQ tile cap, decided
+            // once here (the pack is read, no product has run): 32 on a gfx1100 TP pair whose pack has an IQ-type expert layer,
+            // else 0; STRATA_PREFILL_MMQ_TILE_ROWS, when set, wins ("0" included).  Policy: an engine constant (D7), not derived.
+            std::vector<int> types;
+            for (const auto& f : lay.fmt) { types.push_back(f.gu_type); types.push_back(f.d_type); }
+            if (!lay.native) types.push_back(42);   // the canonical Q2_0 layout
+            strata::prefill::mmq::decide_tile_cap(
+                strata::core::mmq_tile_cap_default(strata::core::gfx1100_tp_pair_applied(), types));
+        }
+#endif
         // APR (prism.hadamard) packs: every expert path rotates its activations (CPU pool: native_quant_act / _h;
         // GPU verify, remote GPUs, prompt FP16 path: hadamard_rows).  Validated end to end on CUDA (sm_86, sm_89 with
         // a two-GPU layer split and peer decode, sm_120) and on HIP gfx1151.  Other HIP architectures run the same
@@ -3786,7 +4251,7 @@ int main(int argc, char** argv) {
                      : std::getenv("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (STRATA_NO_IQ256 set)");
     // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
-    strata::core::ModelGeometry g;
+    strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
     int64_t K = g.n_expert_used;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
@@ -3794,6 +4259,7 @@ int main(int argc, char** argv) {
     // scanning gigabytes of shards first.  Precedence: an EXPLICIT flag over the model file's rope keys over
     // the struct defaults.  The empty --rope-scaling and the 0 --rope-scale mean the flag is absent, so the
     // model file decides; an explicit value - `none` and `1` included, the opt-outs - wins over the model file.
+    strata::kernels::PleConsts ple_consts_run = strata::kernels::ple_artifact_consts();   // the model file's PLE hash constants when it has them   // [claude] q4port: function scope (the PLE setup below reads it)
     {
         // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
         // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
@@ -3821,6 +4287,26 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
+                // own values stay the default for a file that does not.
+                {
+                    auto arr = [&](const char* k, std::vector<uint64_t>& out) {
+                        const strata::MetaValue* v = model_gguf.get(p + k);
+                        if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
+                        for (const strata::MetaValue& e : v->items) out.push_back(e.u);
+                        return true;
+                    };
+                    std::vector<uint64_t> pm, pv, po;
+                    const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv), a3 = arr("ple.head_offsets", po);
+                    if (a1 || a2 || a3) {
+                        std::string perr;
+                        if (!(a1 && a2 && a3) || !strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, ple_consts_run, perr)) {
+                            std::fprintf(stderr, "strata generate: %s: the PLE hash constants in the model file are not usable: %s\n",
+                                         o.native_preset.c_str(), (a1 && a2 && a3) ? perr.c_str() : "one of the three arrays is missing");
+                            return 1;
+                        }
+                    }
+                }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
                              o.native_preset.c_str(), e.what());
@@ -3943,7 +4429,7 @@ int main(int argc, char** argv) {
         {
             const char* a = std::getenv("STRATA_GR_RDNA");
             const char* b = std::getenv("STRATA_GR_RDNA_Q8");
-            if (a && a[0] == '1' && b && b[0] == '1' && !o.native_dense_gguf.empty()) {
+            if (a && a[0] == '1' && b && b[0] == '1' && !o.native_dense_gguf.empty()) {   // [claude] q4gr: rdna_gr is shape-derived (any compiled geometry)
                 // only the tensors the loader can turn into int8 copies (GGUF Q8_0 or BF16, 2-D, ne0 % 32 == 0)
                 try {
                     for (const auto& path : o.native_dense_gguf) {
@@ -4336,7 +4822,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        ss.ple.consts = ple_consts_run;
+        for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {   // the hash may only reach rows the table has
+            if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
+                std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but the table has %llu rows (the model file's hash constants do not fit its PLE table)\n",
+                             h, (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]), (unsigned long long) ple_table.rows());
+                return 1;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -4676,6 +5169,9 @@ int main(int argc, char** argv) {
     // a cache from, or --no-prefill-borrow - do the buffers take a reserve, and then this estimate stands in
     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
     // exact `Prefill::bytes_needed` as soon as it can.
+    // [claude] loan-20261128: the drafter's prompt K/V batch rows (Prefill::mtp_kv_batch: the window + 64 before it), before any
+    // bytes_needed / init: a compact TP region keeps room for that batch (bit-identical drafter K/V)
+    strata::prefill::Prefill::set_mtp_rows(o.mtp.empty() ? 0 : o.mtp_window > 0 ? o.mtp_window + 64 : -1);
     const bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
@@ -5335,10 +5831,23 @@ int main(int argc, char** argv) {
     // the experts no GPU holds over ALL the layers (with CUDA0's share alone, a copy that did not fit kept only layers
     // 0..K-1's experts and read every later layer's from the files)
     std::vector<std::pair<int32_t, int32_t>> profile_all;
+    // [claude] dealb-20261201: the deal's budget when nothing sets it - b*, computed once both cards' cache rooms are known
+    // (CUDA0's sizing below reads CUDA1's room first), before either cache is filled.  `tpd` carries the deal's settings there.
+    struct TpDealState {
+        bool on = false;          // the deal ran (two-card TP by id)
+        bool derive = false;      // the budget is b* (no env value, no table row; or STRATA_TEST_DEAL_BSTAR=1)
+        bool done = false;        // the final deal is in the lists (an explicit budget: at once; b*: after the scan)
+        std::string mode, src;    // STRATA_TP_DEAL; the budget's source for the start-up line
+        double ratio = 0.5;
+        int64_t budget = 0;
+        size_t n0 = 0, n1 = 0;    // pairs selected per card
+    } tpd;
     // TENSOR PARALLEL by id (--tensor-parallel 2): both caches hold every layer - the ranking dealt out alternately, so
     // each card holds half of every layer's hot experts (decided here, before the caches are sized: tp_on follows)
+    // [claude] df2q4 TP: DFlash2 alone (--draft-fallback none) takes TP as --mtp does (tp_on below), so it gets the deal too
     const bool tp2_want = o.tensor_parallel == 2 && multi_gpu && stages.size() == 1 && !split_same && o.batch == 0 &&
-                          o.peer_device < 0 && !o.mtp.empty() && o.spec >= 2;
+                          o.peer_device < 0 &&
+                          (!o.mtp.empty() || (o.draft == "dflash2" && o.draft_fallback == "none" && o.serve)) && o.spec >= 2;
     if (multi_gpu) {
         profile_all = profile;
         std::vector<std::pair<int32_t, int32_t>> mine;
@@ -5352,39 +5861,35 @@ int main(int argc, char** argv) {
             // each half (default 6800, about a card's cache); the rest of the ranking follows in rank order.
             static const std::string deal = [] { const char* v = std::getenv("STRATA_TP_DEAL"); return std::string(v ? v : "half"); }();
             static const int64_t budget = [] { const char* v = std::getenv("STRATA_TP_DEAL_BUDGET"); return v ? std::atoll(v) : 6800; }();
+            // [claude] dealb-20261201 (rule-D.md sec. 5, review-fable-batch8.md X1-X3): no env value and no table row -> the
+            // budget is b* (the largest with every selected pair resident on both cards), computed at CUDA0's sizing below;
+            // until then the lists hold the deal at the compiled 6800 (read before that only for their length, which no cache
+            // size reaches).  An env value or a table row wins as before.  STRATA_TEST_DEAL_BSTAR (a test knob): =1 b* even then;
+            // =0 never b* (no value set: the compiled 6800, as before this build).
+            static const int test_bstar = [] { const char* v = std::getenv("STRATA_TEST_DEAL_BSTAR"); return v == nullptr || v[0] == '\0' ? -1 : v[0] == '1' ? 1 : 0; }();
+            const bool set_b = std::getenv("STRATA_TP_DEAL_BUDGET") != nullptr;
             // STRATA_TP_DEAL_RATIO: card 1's share of each layer's selected pairs (default 0.5).  Card 0 also waits for the
             // CPU rows and rings the host, so a little more of the GPU expert work on card 1 balances the pair.
             static const double ratio = [] { const char* v = std::getenv("STRATA_TP_DEAL_RATIO"); return v ? std::atof(v) : 0.5; }();
-            std::vector<std::pair<int32_t, int32_t>> sel[2], tail[2];
-            std::vector<int64_t> per_layer((size_t) g.n_layers, 0);
-            int64_t taken[2] = {0, 0}, tail_n = 0;
-            const int64_t q_layer = std::max<int64_t>(1, 2 * budget / std::max<int64_t>(g.n_layers, 1));
-            for (const auto& pr : profile) {
-                const int64_t l = pr.first;
-                const int half = l < split_at[0] ? 0 : 1;
-                bool pick;
-                if (deal == "layer") pick = per_layer[(size_t) l] < q_layer;
-                else if (deal == "global") pick = taken[0] + taken[1] < 2 * budget;
-                else pick = taken[half] < budget;
-                if (pick) {
-                    // alternate within the layer, offset by layer ("split": the layer split's own placement, a test)
-                    const int64_t k = per_layer[(size_t) l] + (l & 1);   // the layer's rank among its selected (offset by layer)
-                    const int card = deal == "split" ? half
-                                   : ((int64_t) std::floor((double) (k + 1) * ratio) > (int64_t) std::floor((double) k * ratio)) ? 1 : 0;
-                    sel[card].push_back(pr);
-                    ++per_layer[(size_t) l];
-                    ++taken[half];
-                } else {
-                    tail[(size_t) (tail_n++ & 1)].push_back(pr);
-                }
-            }
+            const strata::program::tp_deal::Deal dl = strata::program::tp_deal::deal(profile, split_at[0], g.n_layers, deal, budget, ratio);
             for (int c = 0; c < 2; ++c) {
                 auto& dst = c == 0 ? mine : stages[0]->profile;
-                dst = sel[c];
-                dst.insert(dst.end(), tail[c].begin(), tail[c].end());
+                dst = dl.list(c);
             }
-            std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
-                         deal.c_str(), sel[0].size(), sel[1].size(), (long long) budget);
+            tpd.on = true;
+            tpd.derive = test_bstar == 1 || (!set_b && test_bstar != 0);
+            tpd.done = !tpd.derive;
+            tpd.mode = deal;
+            tpd.ratio = ratio;
+            tpd.budget = budget;
+            tpd.src = !tpd.derive ? (set_b ? tp_deal_budget_from : std::string("compiled default (STRATA_TEST_DEAL_BSTAR=0)"))
+                    : set_b ? "derived b* (STRATA_TEST_DEAL_BSTAR=1; " + tp_deal_budget_from + " " + std::to_string(budget) + " not used)"
+                            : std::string("derived b*");
+            tpd.n0 = dl.sel[0].size();
+            tpd.n1 = dl.sel[1].size();
+            if (!tpd.derive)
+                std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
+                             deal.c_str(), dl.sel[0].size(), dl.sel[1].size(), (long long) budget);
         } else
         for (size_t i = 0; i < profile.size(); ++i) {
             const auto& pr = profile[i];
@@ -5510,8 +6015,10 @@ int main(int argc, char** argv) {
 
     // ---- TENSOR PARALLEL (core/tp.hpp, --tensor-parallel): each card's session for every layer at half the heads.  The
     // stages' sessions stay (the prompt is read layer-split into them, then handed over: tp_state_move).
+    // [claude] df2q4 TP: --draft dflash2 --draft-fallback none drafts without the MTP layer: TP takes it as it takes --mtp
+    const bool tp_df2_solo = o.draft == "dflash2" && o.draft_fallback == "none" && o.serve;
     const bool tp_on = o.tensor_parallel != 0 && multi_gpu && stages.size() == 1 && !split_same && o.batch == 0 &&
-                       o.peer_device < 0 && !o.mtp.empty() && o.spec >= 2;
+                       o.peer_device < 0 && (!o.mtp.empty() || tp_df2_solo) && o.spec >= 2;
     const bool tp2 = tp_on && o.tensor_parallel == 2;   // experts by id: two residency tables (host_res, host_res1)
     if (o.tensor_parallel && !tp_on)
         std::fprintf(stderr, "strata generate: --tensor-parallel is off (needs a layer split on two GPUs, --mtp with "
@@ -5628,9 +6135,19 @@ int main(int argc, char** argv) {
     // STRATA_TP_HEAD_SPLIT=1 (opt-in): vocabulary rows [V/2, V) of the head on the other card too - the head card
     // computes rows [0, V/2) and combines the two picks (greedy windows; Verifier::set_tp_head_split)
     strata::core::NativeHead tp_head_half;
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::unique_ptr<strata::core::NativeHead> df2_head_part[2];   // [claude] q4tp2: the draft head split's other row ranges on CUDA tp_dev[0]
+#endif
     int64_t tp_head_row0 = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4tp2: on by default in a selected-geometry build (the greedy windows; a sampled one runs the whole head, see
+    // Verifier::tp_hs_init) - 0.3 ms less a window (q4tp2-REPORT.md); STRATA_TP_HEAD_SPLIT=0 turns it off
+    if (tp_on && (std::getenv("STRATA_TP_HEAD_SPLIT") == nullptr || std::atoi(std::getenv("STRATA_TP_HEAD_SPLIT")) != 0) &&
+        stages[0]->head.loaded()) {
+#else
     if (tp_on && std::getenv("STRATA_TP_HEAD_SPLIT") != nullptr && std::atoi(std::getenv("STRATA_TP_HEAD_SPLIT")) != 0 &&
         stages[0]->head.loaded()) {
+#endif
         const strata::core::OnDevice on(tp_dev[0]);
         const int64_t V = stages[0]->head.rows();
         const int64_t row0 = V / 2 / 256 * 256;
@@ -5660,6 +6177,20 @@ int main(int argc, char** argv) {
         bool ok = asked && multi_gpu && stages.size() == 1 && o.batch == 0 && o.peer_device < 0 && !stage_trim &&
                   kd != nullptr && kd[0] == '1' && g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1 &&
                   stages[0]->ss.qsa_states[stages[0]->ss.qsa_primary()].kv_mode == 1;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4pf3: TP prefill with resident K/V (no --kv-resident): each card's foreign session keeps its own
+        // VRAM K/V of the other stage's layers (the TP arena already has room for it), every TP chunk writes both
+        // halves' rows into it, and run_tp copies the owner's cells before pos0 in.  The DP read (alternating chunks)
+        // needs the shared host copy, so it is never planned here (g_dp_resident: thresholds_now)
+        if (!ok && asked && tp_on && strata::prefill::Prefill::tp_prefill_env() && multi_gpu && stages.size() == 1 &&
+            o.batch == 0 && o.peer_device < 0 && !stage_trim && g.n_qsa_layers() > 0 &&
+            ss.qsa_states[ss.qsa_primary()].kv_mode == 0 && stages[0]->ss.qsa_states[stages[0]->ss.qsa_primary()].kv_mode == 0 &&
+            ss.qsa_states[ss.qsa_primary()].kv_elastic < 0 &&
+            !(std::getenv("STRATA_TP_KV_RESIDENT") != nullptr && std::getenv("STRATA_TP_KV_RESIDENT")[0] == '0')) {
+            ok = true;            // (STRATA_TP_KV_RESIDENT=0: the old rule, streamed K/V only)
+            g_dp_resident = true;
+        }
+#endif
         if (asked && !ok)
             std::fprintf(stderr, "strata generate: STRATA_DP_PREFILL is off (two GPUs in a layer split, no --batch / "
                                  "--peer-device / stage trim, streamed K/V and STRATA_KV_HOST_DMA=1)\n");
@@ -5737,6 +6268,15 @@ int main(int argc, char** argv) {
             }
         }
         dp_on = ok;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!dp_on) g_dp_resident = false;
+        if (g_dp_resident) {
+            g_dp_resident_ctx = o.max_context;
+            dp_resident_thresholds(thresholds_now());
+            std::fprintf(stderr, "strata generate: DP prompt path with resident K/V: TP prefill only (no DP read), "
+                                 "segments up to %lld tokens\n", (long long) thresholds_now().tp_hi);
+        }
+#endif
         if (dp_on)
             std::fprintf(stderr, "strata generate: DP prompt path on: CUDA0 also holds layers [%lld, %lld), CUDA%d layers "
                                  "[0, %lld) (prompts of STRATA_DP_MIN tokens and more read both GPUs on alternating chunks)\n",
@@ -5919,14 +6459,39 @@ int main(int argc, char** argv) {
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     strata::core::MtpDrafter mtp;
 #if defined(STRATA_HAVE_DFLASH2)
-    strata::core::Dflash2Drafter df2;   // --draft dflash2 (CLI spec loop only)
+    strata::core::Dflash2Drafter df2;   // --draft dflash2 (the CLI spec loop, and [claude] df2q4: the one-card --serve loop)
     bool use_df2 = false;
+    // [claude] df2q4: the draft vocabulary DFlash2's head is gathered from ("" or a missing file: the whole head), and what that head, its
+    // logits and staging take on the card (bound after the expert cache is sized, so the cache leaves room for it)
+    auto df2_vocab_path = [&]() -> std::string {
+        return !o.mtp_draft_vocab.empty() ? o.mtp_draft_vocab : o.mtp.empty() ? std::string() : o.mtp + "/draft_vocab.bin";
+    };
+    auto df2_head_bytes = [&](uint64_t row_bytes, int64_t n_vocab) -> int64_t {
+        int64_t rows = n_vocab;
+        if (const std::string vf = df2_vocab_path(); !vf.empty())
+            if (std::FILE* f = std::fopen(vf.c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long size = std::ftell(f);
+                std::fclose(f);
+                if (size >= 4 && size % 4 == 0) rows = (int64_t) (size / 4);
+            }
+        const int64_t gathered = rows < n_vocab ? rows * (int64_t) row_bytes + rows * 4 : 0;   // a subset's head rows are copied; the whole head is read in place
+        return gathered + (int64_t) strata::core::Dflash2Drafter::kDrafts * rows * 4 + (48 << 20);
+    };
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
-    static const strata::core::ModelGeometry draft_geometry{};
+    static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
-    if (!o.mtp.empty()) {
+    bool df2_solo = false;   // [claude] df2q4: --draft-fallback none: DFlash2 alone, no MTP layer
+#if defined(STRATA_HAVE_DFLASH2)
+    if (o.draft == "dflash2" && o.draft_fallback == "none") {
+        df2_solo = true;
+        if (o.mtp_draft_vocab.empty() && !o.mtp.empty()) o.mtp_draft_vocab = o.mtp + "/draft_vocab.bin";   // --mtp DIR names the vocabulary only
+        o.mtp.clear();
+    }
+#endif
+    if (!o.mtp.empty() || df2_solo) {
         if (o.spec < 2) {
             std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
             o.mtp.clear();
@@ -5947,39 +6512,52 @@ int main(int argc, char** argv) {
         mtp.set_ple_session(&ss);
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
-            const char* why = o.mtp.empty() ? "it needs --mtp (the fallback) and --spec 2 or more"
+            const char* why = df2_solo && o.spec < 2 ? "it needs --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)"
+                              : o.mtp.empty() && !df2_solo ? "it needs --mtp (the fallback) and --spec 2 or more"
                               : !native_pack ? "it needs a native pack"
-                              : multi_gpu || o.batch > 0 || o.serve ? "it is for one card and the CLI run (not --serve, --batch or a layer split) in this build"
+                              : o.batch > 0 || o.pipeline_windows >= 2 ? "it drafts one request a window at a time (not --batch or --pipeline-windows)"
+                              : multi_gpu && !(tp_on && o.serve) ? "on two cards it needs --serve with --tensor-parallel (not a layer split alone, not a CLI run)"
+                              : o.tensor_parallel && !tp_on ? "tensor parallel is off here (see above)"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
-                if (df2.load(o.draft_model, 0, err)) {
-                    use_df2 = true;
-                    // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
-                    // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
-                    // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
-                    cudaDeviceProp dp{};
-                    if (cudaGetDeviceProperties(&dp, 0) == cudaSuccess) {
+                // [claude] df2q4 TP: on the head card (the last stage's: the head, the sampling and the MTP are there)
+                if (df2.load(o.draft_model, tp_on && last_st != nullptr ? last_st->dev : 0, err)) {
+                    // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row for
+                    // each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack that names one of the model's last two layers cannot be
+                    // served this way: said once, and the MTP drafts instead (as for a pack that does not load) rather than the drafter reading a short tap row.
+                    if (o.draft_tap_block && strata::core::tap_plan::total(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+                        std::fprintf(stderr, "strata generate: --draft-tap block-input: %s names a target layer of the model's last two (%zu taps, %d layers); "
+                                             "the layer after it is not there. The MTP drafts instead.\n",
+                                     o.draft_model.c_str(), df2.tap_layers().size(), (int) g.n_layers);
+                    } else {
+                        use_df2 = true;
+                        // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
+                        // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
+                        // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
+                        cudaDeviceProp dp{};
+                        if (cudaGetDeviceProperties(&dp, 0) == cudaSuccess) {
 #if defined(STRATA_USE_HIP)
-                        const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
+                            const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
 #else
-                        const bool uma = false;
+                            const bool uma = false;
 #endif
 #if defined(STRATA_USE_HIP)
-                        const int cc_major = 0;
+                            const int cc_major = 0;
 #else
-                        const int cc_major = dp.major;
+                            const int cc_major = dp.major;
 #endif
-                        const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major);
-                        if (cap > 0 && o.spec > cap) {
-                            std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
-                                         o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
-                            o.spec = cap;
-                        }
+                            const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major);
+                            if (cap > 0 && o.spec > cap) {
+                                std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
+                                             o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
+                                o.spec = cap;
+                            }
 #if !defined(STRATA_USE_HIP)
-                        if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
-                            std::fprintf(stderr, "strata generate: --draft dflash2: on a 12 GB NVIDIA card the MTP drafter was faster in most measurements "
-                                                 "(code prompts at a window of 6 gained 3%%); continuing as asked\n");
+                            if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
+                                std::fprintf(stderr, "strata generate: --draft dflash2: on a 12 GB NVIDIA card the MTP drafter was faster in most measurements "
+                                                     "(code prompts at a window of 6 gained 3%%); continuing as asked\n");
 #endif
+                        }
                     }
                 } else {
                     std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
@@ -5989,6 +6567,10 @@ int main(int argc, char** argv) {
             } else {
                 std::fprintf(stderr, "strata generate: --draft dflash2 is off: %s; the MTP drafts instead\n", why);
             }
+        }
+        if (df2_solo && !use_df2) {   // [claude] df2q4: nothing would draft (upstream ends the start the same way)
+            std::fprintf(stderr, "strata generate: --draft-fallback none: DFlash2 did not start (see above) and no MTP layer is loaded\n");
+            return 1;
         }
 #endif
         if (batch_mtp) {
@@ -6335,7 +6917,8 @@ int main(int argc, char** argv) {
                         int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                        if (use_df2 && native_head.loaded()) mtp_b += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits
+                        if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes(native_head.row_bytes(), n_vocab);   // DFlash2's own draft head and logits
+                        if (use_df2 && o.serve) mtp_b += (int64_t) 2048 * (int64_t) df2.tap_layers().size() * (int64_t) g.n_embd * 4;   // [claude] df2q4: serve's prompt tap staging
 #endif
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -6582,7 +7165,8 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
+        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes(native_head.row_bytes(), n_vocab);   // DFlash2's own draft head and logits, bound after this
+        if (use_df2 && o.serve) mtp_bind += (int64_t) 2048 * (int64_t) df2.tap_layers().size() * (int64_t) g.n_embd * 4;   // [claude] df2q4: serve's prompt tap staging
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
@@ -6738,6 +7322,34 @@ int main(int argc, char** argv) {
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        if (tpd.on && tpd.derive && !tpd.done) {
+            // [claude] dealb-20261201: b*, now that both rooms are known and before either cache is filled.  CUDA0's cap is the
+            // one this loop uses; CUDA1's room is the reading its own sizing makes below (stage_room(dev, true, false): nothing
+            // is allocated on CUDA1 between here and there - CUDA0's cache opens and fills, and the start-up line prints the
+            // final slots of both).  Then the deal again at b* (deal() unchanged), into both lists.
+            namespace TD = strata::program::tp_deal;
+            const int64_t room1 = stage_room(stages[0]->dev, true, false);
+            std::vector<int64_t> stride((size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                stride[(size_t) l] = strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l), slot_guard);
+            const auto bt0 = std::chrono::steady_clock::now();
+            const TD::BStar bs = TD::bstar(profile_all, split_at[0], g.n_layers, tpd.mode, tpd.ratio, stride, (int64_t) cap, room1);
+            const double bt = std::chrono::duration<double>(std::chrono::steady_clock::now() - bt0).count();
+            const TD::Deal dl = TD::deal(profile_all, split_at[0], g.n_layers, tpd.mode, bs.at.b, tpd.ratio);
+            profile = dl.list(0);
+            stages[0]->profile = dl.list(1);
+            tpd.budget = bs.at.b;
+            tpd.n0 = dl.sel[0].size();
+            tpd.n1 = dl.sel[1].size();
+            tpd.done = true;
+            std::fprintf(stderr, "strata generate: tensor parallel deal budget b* = %lld: the largest with every selected pair "
+                                 "resident on both cards (CUDA0 cap %lld B, CUDA1 room %lld B; scanned down from %lld, %lld "
+                                 "budgets, %.2f s; predicted slots %lld / %lld)\n",
+                         (long long) bs.at.b, (long long) cap, (long long) room1, (long long) bs.hi, (long long) bs.steps, bt,
+                         (long long) bs.at.s0, (long long) bs.at.s1);
+            std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
+                         tpd.mode.c_str(), dl.sel[0].size(), dl.sel[1].size(), (long long) bs.at.b);
+        }
         for (const auto& pr : profile) {
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
@@ -6752,6 +7364,12 @@ int main(int argc, char** argv) {
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
+    }
+    if (tpd.on && !tpd.done) {   // [claude] dealb-20261201: b* needs CUDA0's sized loop (a native pack, a profile, a cache)
+        tpd.done = true;
+        tpd.src = "compiled default (b* needs a native pack's sized CUDA0 cache)";
+        std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
+                     tpd.mode.c_str(), tpd.n0, tpd.n1, (long long) tpd.budget);
     }
     // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
     // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
@@ -7014,7 +7632,16 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
         // to hold back is the windows - and `free_b` has already lost the drafter.
-        const int64_t room = stage_room(st.dev, true, false);
+        int64_t room = stage_room(st.dev, true, false);
+#if defined(STRATA_HAVE_DFLASH2)
+        // [claude] df2q4 TP: the drafter's card (its pack and ring are allocated already): what it binds later - its draft head and logits,
+        // the verifier's taps and the stage's prompt tap staging (2048 rows), and the TP tap collector's staging
+        if (use_df2 && tp_on && &st == last_st && st.head.loaded()) {
+            const int64_t df2_later = df2_head_bytes(st.head.row_bytes(), n_vocab) +
+                                      (int64_t) 2048 * (int64_t) df2.tap_layers().size() * (int64_t) g.n_embd * 4 + (int64_t) (16 << 20);
+            room = std::max<int64_t>(0, room - df2_later);
+        }
+#endif
         const strata::core::OnDevice on(st.dev);
         {
             size_t fb = 0, tb = 0;
@@ -7080,6 +7707,14 @@ int main(int argc, char** argv) {
     }
     if (multi_gpu)
         std::fprintf(stderr, "strata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
+    if (tpd.on && !stages.empty()) {
+        // [claude] dealb-20261201: one line - the budget, its source, N + M, both caches' final slots (rule-D.md sec. 5, X1)
+        const int64_t s0 = xcache.slots(), s1 = stages[0]->cache.slots();
+        std::fprintf(stderr, "strata generate: tensor parallel deal budget %lld (%s): %zu + %zu pairs selected, final slots "
+                             "CUDA0 %lld / CUDA1 %lld, every selected pair resident: %s\n",
+                     (long long) tpd.budget, tpd.src.c_str(), tpd.n0, tpd.n1, (long long) s0, (long long) s1,
+                     (int64_t) tpd.n0 <= s0 && (int64_t) tpd.n1 <= s1 ? "yes" : "no");
+    }
 
     // ---- LAYER 2: exact startability probe on the live free figures.  Every session, cache and batch slot is
     // carved by now, so `cudaMemGetInfo` reads what serve's own_fits (5855-5869) will read.  Run serve's own
@@ -7384,6 +8019,10 @@ int main(int argc, char** argv) {
         strata::core::stage_timing_name(13, "  gdn: gdn_step");
         strata::core::stage_timing_name(14, "  gdn: z + out_norm");
         strata::core::stage_timing_name(15, "  gdn: out gemv");
+    }
+    if (!o.dump_prompt_counts.empty()) {   // [claude] planner rev 5: the pack routing-table builder's input (append)
+        if (std::FILE* cf = std::fopen(o.dump_prompt_counts.c_str(), "ab")) strata::prefill::Prefill::set_count_dump(cf);
+        else std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_prompt_counts.c_str());
     }
     std::FILE* routing = nullptr;
     if (!o.dump_routing.empty()) {
@@ -8048,11 +8687,7 @@ int main(int argc, char** argv) {
     // `lend_bytes` went with the single-cache serve loan: a participant's loan is priced by `part_bytes` from its
     // OWN cache, and the only other user of the old helper was the serve path's own relayout.
     auto request_chunk = [](int64_t tokens, int64_t max_chunk) -> int64_t {
-        if (tokens <= 0 || max_chunk <= 0) return 0;
-        const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
-                                    ? tokens
-                                    : ((tokens + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
+        return strata::program::segment_plan::request_chunk(tokens, max_chunk);   // [claude] planner step 1: the rule moved
     };
     // STRATA_PREFILL_EQUAL=1 (opt-in, PR #693): a segment of `tokens` reads in n = ceil(tokens / max_chunk) chunks of EQUAL
     // size (ceil(tokens / n) rounded up to 256) instead of full chunks and a short last one.  A chunk of
@@ -8061,30 +8696,18 @@ int main(int argc, char** argv) {
     // stream_all_min_tokens() stays as it is (it moves only the experts its own tokens route to).  Used ONLY where a
     // segment's chunk is chosen (the serve lend, generate's prompt); `request_chunk` is unchanged because
     // STRATA_SPLIT_SMALL_OWN uses it too.  The chunk geometry changes the rounding, so it is off by default.
-    static const bool equal_chunks = [] { const char* e = std::getenv("STRATA_PREFILL_EQUAL"); return e != nullptr && e[0] == '1'; }();
+    // [claude] planner step 1: the rule moved to segment_plan::equal_chunk (STRATA_PREFILL_EQUAL / _TAIL_MAX parsed once there)
     auto equal_chunk = [&](int64_t tokens, int64_t max_chunk) -> int64_t {
-        const int64_t plain = request_chunk(tokens, max_chunk);
-        if (!equal_chunks || tokens <= 0 || max_chunk <= 0) return plain;
-        const int64_t n = tokens / max_chunk + (tokens % max_chunk != 0);
-        const int64_t last = tokens - (n - 1) * max_chunk;
-        // [claude] 2026-11-11 STRATA_PREFILL_EQUAL_TAIL_MAX=<tokens> (default: no limit): the short-last-chunk exception only
-        // for chunks up to that size.  With STRATA_PREFILL_AUTO_MAX 49152 a 57K prompt read 49152 + 8185: the 49152 loan
-        // took 81% of a Q4 1-GPU cache, so both passes streamed nearly every expert (18.6 s against 15.35 s in two 28672
-        // chunks); past the limit the prompt is split evenly whatever its tail.  Default 32768 since 2026-11-11 (review 2,
-        // section 4: the unlimited default was the configuration that regressed)
-        static const int64_t equal_tail_max = [] { const char* v = std::getenv("STRATA_PREFILL_EQUAL_TAIL_MAX"); return v ? (int64_t) std::atoll(v) : (int64_t) 32768; }();
-        if (n <= 1 || (last < strata::prefill::Prefill::stream_all_min_tokens() && max_chunk <= equal_tail_max)) return plain;
-        const int64_t per = tokens / n + (tokens % n != 0);
-        const int64_t rounded = per > std::numeric_limits<int64_t>::max() - 255 ? per : ((per + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
+        return strata::program::segment_plan::equal_chunk(tokens, max_chunk, legacy_thresholds(),
+                                                          strata::prefill::Prefill::stream_all_min_tokens());
     };
     // #2824: the chunk a request of `tokens` reads in when the host-aware plan chose `plan` (< cap, the buffers' chunk = what the VRAM
     // scan picked).  A prompt that fits one chunk of `cap` keeps ONE chunk, as before (a single pass reads each expert once, so the
     // page cache cannot thrash, and splitting it would only add a pass); a longer one reads in n = ceil(tokens / plan) chunks of
     // EQUAL size (no tiny tail), at most `cap`.
     auto planned_chunk = [&](int64_t tokens, int64_t cap, int64_t plan) -> int64_t {
-        if (plan <= 0 || plan >= cap || tokens <= 0) return equal_chunk(tokens, cap);
-        return strata::program::prefill_plan::balanced_chunk(tokens, cap, plan);
+        return strata::program::segment_plan::planned_chunk(tokens, cap, plan, legacy_thresholds(),
+                                                            strata::prefill::Prefill::stream_all_min_tokens());
     };
     // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk halved until it fits,
     // or with --prefill auto the largest chunk whose buffers take at most kAutoLendPct % of the slots (a
@@ -8877,6 +9500,9 @@ int main(int argc, char** argv) {
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
         strata::prefill::Prefill sp;
+#if defined(STRATA_HAVE_DFLASH2)
+        Df2TapCollector df2_col;   // [claude] df2q4 TP: the two stages' prompt taps put together (one card: unused)
+#endif
         // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
         struct RamAdapt2 {
             bool on = false;
@@ -8946,6 +9572,7 @@ int main(int argc, char** argv) {
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
             bool issued = false;           // its refill copies are queued (DP: early, while the other GPU reads)
+            int64_t late_cap = -1;         // [claude] per-context refill parity (segment_plan::head_rows): -1 = today's rule
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -9160,6 +9787,188 @@ int main(int argc, char** argv) {
                     p.first = (int32_t) (p.cache->slots() - part_slots(p, chunk));
                     p.first_now = p.first;
                 }
+                // [claude] planner rev 5 (review 5 B1): the loan per path as a start-up fact, so the cost model reads it from the
+                // engine and not from any read's log - part_slots at a chunk grid, the chunk staged (threshold above it) and
+                // streamed at a threshold equal to it (the stream-all loan just above a limit of c).  Developer engines only (--calibration-plans); no read, no allocation.
+                if (o.calibration_plans) {
+                    std::string st, sa;
+                    for (int64_t c = 1024; c <= chunk; c += (c < 16384 ? 512 : 4096)) {
+                        strata::prefill::Prefill::set_part_stream_min(c + 1);
+                        const int64_t ks = part_slots(pf_parts[0], c);
+                        strata::prefill::Prefill::set_part_stream_min(c);   // streamed AT a limit of c (MMQ's rows follow the limit)
+                        const int64_t ka = part_slots(pf_parts[0], c);
+                        st += " " + std::to_string(c) + ":" + std::to_string(ks);
+                        sa += " " + std::to_string(c) + ":" + std::to_string(ka);
+                    }
+                    strata::prefill::Prefill::set_part_stream_min(0);   // back to today's rule
+                    std::fprintf(stderr, "strata plan: loan table staged (chunk:slots)%s\n", st.c_str());
+                    std::fprintf(stderr, "strata plan: loan table streamed (chunk:slots)%s\n", sa.c_str());
+                    std::fprintf(stderr, "strata plan: cache %lld slots, %llu bytes\n", (long long) pf_parts[0].cache->slots(),
+                                 (unsigned long long) pf_parts[0].cache->bytes());
+                }
+                // [claude] planner rev 5 (review 10, 11) SHADOW: option C's start-up facts - the loan tables (the same grid as the print
+                // above), slots and bytes, the profile's ranking, and M1 (the link rate at the slot size, from the pinned arena, timed
+                // like rev4/mb/mb.hip: wall clock around the enqueue and the sync); the result of an earlier load with the same key is
+                // only LOGGED next to this load's own derivation (review 11 M1: never skip it).  Nothing here changes any plan.
+                const std::string ppath = !o.planner.empty() ? o.planner : o.planner_shadow;
+                if (!o.planner.empty()) {   // review 14 F6: why --planner does not apply on this load (printed at READY)
+                    if (pf_parts.size() != 1) g_shadow.why_off = std::to_string(pf_parts.size()) + " prompt paths (two cards / a layer split): the planner is one-card only";
+                    else if (o.batch > 0) g_shadow.why_off = "--batch slots are configured";
+                    else if (srcp == nullptr) g_shadow.why_off = "no expert source";
+                }
+                if (!ppath.empty() && (!o.planner.empty() || o.calibration_plans) && pf_parts.size() == 1 && srcp != nullptr && o.batch <= 0) {   // (review 11b: no --batch slots)
+                    g_shadow.apply = !o.planner.empty();
+                    g_shadow.eligible = g_shadow.apply;
+                    g_shadow.configured = strata::prefill::Prefill::legacy_stream_min_tokens();   // (review 14 F2: before any return below)
+                    namespace PC = strata::program::planner_c;
+                    std::string perr;
+                    const size_t sl = ppath.find_last_of('/');
+                    const std::string pdir = sl == std::string::npos ? "." : ppath.substr(0, sl);
+                    // review 15 D1: the table must be built under this --expert-profile (its `profile` line = this file's hash)
+                    const uint64_t prof_hash = PC::file_hash(o.expert_profile);
+                    try {   // review 11: a malformed pack turns the shadow off, it never stops the engine
+                        g_shadow.on = PC::load_pack(ppath, pdir, g_shadow.pack, perr) &&
+                                      PC::load_rank(o.expert_profile, g_shadow.pack.layers, g_shadow.pack.experts, g_shadow.facts.rank, perr) &&
+                                      PC::validate(g_shadow.pack, g.n_layers, g.n_expert, perr, (int64_t) g.n_vocab, prof_hash != 0 ? prof_hash : 1);
+                    } catch (const std::exception& ex) { g_shadow.on = false; perr = std::string("malformed pack: ") + ex.what(); }
+                    // the pack must be this model's: the engine pack it was built from (its directory name) is in the pack
+                    const size_t ps = o.pack.find_last_of('/');
+                    const std::string pack_name = ps == std::string::npos ? o.pack : o.pack.substr(ps + 1);
+                    if (g_shadow.on && !g_shadow.pack.engine_pack.empty() && g_shadow.pack.engine_pack != pack_name) {
+                        g_shadow.on = false; perr = "the pack table was built for " + g_shadow.pack.engine_pack + ", this engine loads " + pack_name;
+                    }
+                    g_shadow.pack_ok = g_shadow.on;
+                    if (!g_shadow.on) {
+                        if (std::FILE* pf = std::fopen(ppath.c_str(), "rb")) std::fclose(pf);
+                        else perr = "pack missing: " + ppath;   // a host without the pack: fallback level 1 with the key, never an error
+                        g_shadow.why_off = perr;
+                        if (g_shadow.apply) std::fprintf(stderr, "strata planner: the pack cannot be used (%s)\n", perr.c_str());   // review 14 F6
+                        else std::fprintf(stderr, "strata planner shadow: OFF (%s)\n", perr.c_str());
+                    }
+                    if (g_shadow.on) {
+                        PC::Facts& f = g_shadow.facts;
+                        f.slots = pf_parts[0].cache->slots();
+                        f.cache_bytes = (double) pf_parts[0].cache->bytes();
+                        for (int64_t c = 1024; c <= chunk; c += (c < 16384 ? 512 : 4096)) {
+                            strata::prefill::Prefill::set_part_stream_min(c + 1);
+                            f.loan_staged[c] = (double) part_slots(pf_parts[0], c);
+                            strata::prefill::Prefill::set_part_stream_min(c);
+                            f.loan_streamed[c] = (double) part_slots(pf_parts[0], c);
+                        }
+                        strata::prefill::Prefill::set_part_stream_min(0);
+                        g_shadow.configured = strata::prefill::Prefill::legacy_stream_min_tokens();
+                        // M1: 384 copies of one slot's bytes (cache bytes / slots, the model's b) from pinned arena blobs - each copy at
+                        // most its own blob's size (the next blob's address in the same layer bounds it: review 11, no over-read) - into a
+                        // 32-slot scratch ring on the engine's main stream (no new stream: review 11, the queue order stays), timed as
+                        // mb.hip times it (wall clock around the enqueue and the stream sync).  Review 17c D11: after one warm-up, timed
+                        // passes until the last three agree within kCacheBwTol (their median; 3 passes when quiet), at most kM1MaxPasses
+                        // (then the 2nd fastest pass, and no cache record from this load) - PC::m1_from_passes
+                        const size_t bytes = (size_t) (f.cache_bytes / (double) f.slots);
+                        std::vector<std::pair<const uint8_t*, size_t>> srcs;
+                        for (int64_t l = 0; l + 1 < g.n_layers && srcs.size() < 384; ++l)
+                            for (int64_t e = 0; e + 1 < g.n_expert && srcs.size() < 384; ++e) {
+                                if (!srcp->pinned(l, e) || !srcp->pinned(l, e + 1)) continue;
+                                const uint8_t* bp = srcp->blob_stable(l, e);
+                                const uint8_t* bn = srcp->blob_stable(l, e + 1);
+                                if (bp == nullptr || bn == nullptr || bn <= bp) continue;
+                                srcs.emplace_back(bp, std::min(bytes, (size_t) (bn - bp)));
+                            }
+                        void* scratch = nullptr;
+                        size_t moved = 0;
+                        for (const auto& sp_ : srcs) moved += sp_.second;
+                        if (srcs.size() == 384 && cudaMalloc(&scratch, 32 * bytes) == cudaSuccess) {
+                            std::vector<double> gbs;
+                            bool settled = false;
+                            for (int pass = 0; pass <= PC::kM1MaxPasses && !settled; ++pass) {
+                                cudaStreamSynchronize(main_stream);
+                                const auto t0 = std::chrono::steady_clock::now();
+                                for (size_t i = 0; i < srcs.size(); ++i)
+                                    cudaMemcpyAsync((uint8_t*) scratch + (i % 32) * bytes, srcs[i].first, srcs[i].second, cudaMemcpyHostToDevice, main_stream);
+                                cudaStreamSynchronize(main_stream);
+                                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                                if (pass > 0 && ms > 0) gbs.push_back((double) moved / (ms / 1e3));
+                                if (pass > 0) f.bw = PC::m1_from_passes(gbs, PC::kCacheBwTol, settled);
+                            }
+                            g_shadow.m1_settled = settled;
+                            if (gbs.size() >= 3) {   // review 11b N3 / 17c D11: every pass, settled or not, and the bytes moved
+                                std::string pl;
+                                char pb[32];
+                                for (double x : gbs) { std::snprintf(pb, sizeof pb, " %.4f", x / 1e9); pl += pb; }
+                                std::fprintf(stderr, "strata planner shadow: M1 passes%s GB/s, %s after %zu, %zu copies, %zu bytes (slot %zu)\n", pl.c_str(),
+                                             settled ? "settled" : "NOT settled", gbs.size(), srcs.size(), moved, bytes);
+                            }
+                        }
+                        (void) cudaGetLastError();
+                        if (scratch) cudaFree(scratch);
+                        if (f.bw <= 0) { g_shadow.on = false; g_shadow.why_off = "the link probe could not run";
+                                         std::fprintf(stderr, g_shadow.apply ? "strata planner: no start-up facts (the link probe could not run)\n" : "strata planner shadow: OFF (the link probe could not run)\n"); }
+                    }
+                    if (g_shadow.on) {
+                        // the key (review 11 M2/M3/S1/S2): host, this binary's content, the pack's content, the card and its copy mode,
+                        // slots and bytes, context and chunk
+                        char hn[256] = "";
+#if defined(_WIN32)
+                        // #27: gethostname is winsock on Windows (ws2_32 + include order); COMPUTERNAME is the same host identity
+                        std::snprintf(hn, sizeof hn, "%s", std::getenv("COMPUTERNAME") ? std::getenv("COMPUTERNAME") : "");
+#else
+                        gethostname(hn, sizeof hn - 1);
+#endif
+                        int dev = 0; cudaGetDevice(&dev);
+                        char pci[64] = "";
+#if defined(STRATA_USE_HIP)
+                        if (hipDeviceGetPCIBusId(pci, sizeof pci, dev) != hipSuccess) { (void) cudaGetLastError(); std::snprintf(pci, sizeof pci, "dev%d", dev); }
+#else
+                        if (cudaDeviceGetPCIBusId(pci, sizeof pci, dev) != cudaSuccess) { (void) cudaGetLastError(); std::snprintf(pci, sizeof pci, "dev%d", dev); }
+#endif
+                        if (!g_shadow.pack.host.empty()) {   // review 18a R2: the table names the host it was measured on; another host -> a warning
+                            const std::string here = PC::host_facts(pci);
+                            if (here != g_shadow.pack.host)
+                                std::fprintf(stderr, "strata planner: WARNING: the table was built on another host (table: %s; this host: %s): its reference "
+                                             "start and measured times may not hold here - rebuild the table on this host\n", g_shadow.pack.host.c_str(), here.c_str());
+                        }
+                        const char* sdma = std::getenv("HSA_ENABLE_SDMA");
+                        // review 15: profile= (D1, the table's profile line was checked above), args_env= (D2: PC::args_env_hash - the
+                        // command line less argv[0], and the STRATA_/HSA_/GPU_ environment as launched, sorted), boot= and kernel= (D3: the
+                        // first load of every boot derives; Linux only, empty elsewhere)
+                        std::string boot, kernel;
+#if !defined(_WIN32)
+                        if (std::FILE* bf = std::fopen("/proc/sys/kernel/random/boot_id", "r")) {
+                            char bl[128] = ""; if (std::fgets(bl, sizeof bl, bf)) boot = bl; std::fclose(bf);
+                            while (!boot.empty() && (boot.back() == '\n' || boot.back() == ' ')) boot.pop_back();
+                        }
+                        struct utsname un{};
+                        if (uname(&un) == 0) kernel = un.release;
+#endif
+                        for (char& ch : kernel) if (ch == ' ') ch = '_';
+                        const uint64_t args_env = PC::args_env_hash(PC::nul_list("/proc/self/cmdline"), PC::nul_list("/proc/self/environ"));
+                        char kb[1024];
+                        std::snprintf(kb, sizeof kb, "host=%s exe=%016llx pack=%016llx profile=%016llx gpu=%s sdma=%s slots=%lld bytes=%.0f context=%lld chunk=%lld "
+                                      "args_env=%016llx boot=%s kernel=%s", hn,
+                                      (unsigned long long) PC::file_hash("/proc/self/exe"), (unsigned long long) g_shadow.pack.content_hash,
+                                      (unsigned long long) g_shadow.pack.profile_hash, pci,
+                                      sdma ? sdma : "default", (long long) g_shadow.facts.slots, g_shadow.facts.cache_bytes, (long long) o.max_context,
+                                      (long long) chunk, (unsigned long long) args_env, boot.c_str(), kernel.c_str());
+                        g_shadow.key = kb;
+                        g_shadow.pci = pci;
+                        { char ae[24]; std::snprintf(ae, sizeof ae, "%016llx", (unsigned long long) args_env); g_shadow.args_env = ae; }
+                        g_shadow.cache_path = ppath + ".shadow-cache";
+                        std::fprintf(stderr, "strata planner shadow: ON - %s; M1 %.4f GB/s; configured staged limit %lld; %s\n",
+                                     kb, g_shadow.facts.bw / 1e9, (long long) g_shadow.configured,
+                                     g_shadow.apply ? "the X cache is read at READY: a miss runs the 8 start reads"
+                                                    : "waiting for the canned start reads (PLAN_PROBE)");
+                        if (std::FILE* cf = std::fopen(g_shadow.cache_path.c_str(), "r")) {   // earlier loads with this key: LOGGED only
+                            char line[2048];
+                            while (std::fgets(line, sizeof line, cf)) {
+                                std::string ln(line); const size_t bar = ln.find(" | ");
+                                double cbw = 0;
+                                if (bar != std::string::npos && ln.compare(0, bar, g_shadow.key) == 0 && std::sscanf(ln.c_str() + bar + 3, "bw %lf", &cbw) == 1 && cbw > 0)
+                                    std::fprintf(stderr, "strata planner shadow: earlier load with this key (M1 now %+.2f%% against it): %s",
+                                                 100.0 * (g_shadow.facts.bw / cbw - 1), ln.c_str() + bar + 3);
+                            }
+                            std::fclose(cf);
+                        }
+                    }
+                }
                 // #340: a split stage whose card still has room for the chunk's buffers (its cache already holds
                 // every expert of its layers, so auto stopped short of its VRAM) keeps them as its own instead of
                 // borrowing cache slots: nothing of it is lent, streamed during the prompt or refilled after it.
@@ -9276,6 +10085,13 @@ int main(int argc, char** argv) {
         // `--prefill auto` split could stop at start with "device buffers for a chunk of 2048 tokens do not fit".  A
         // chunk that does not fit is tried again one size smaller, down to 512 tokens (a smaller chunk only reads slower).
         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude] q4pf2: TP prefill (STRATA_TP_PREFILL, a TP-pair default) on the TP config, whose stages keep their
+            // own prompt buffers: with the DP link on those layouts carve the exchange buffers too (the loan path sets this
+            // per request).  [claude] q4pf3: own rows (STRATA_TP_PREFILL_OWNROWS, the TP-pair default) again - the fault at
+            // chunks > 4096 was the DFlash2 block-input tap reading every row of the own-row `mixed` (prefill.cpp tap_lo)
+            if (tp_on && dp_on && strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(true);
+#endif
             for (size_t i = 0; i < stages.size(); ++i) {
                 GpuStage& st = *stages[i];
                 st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
@@ -9693,6 +10509,9 @@ int main(int argc, char** argv) {
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && !tp_on) ver.set_taps(df2.tap_layers(), o.draft_tap_block);   // [claude] df2q4: the serve windows tap for the drafter (TP: tpv[1] below)
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err) ||
             (use_mtp && !prefill_head_alias_bound && (mtp.set_hc_r8_allowed(!pipe), true) && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -9702,6 +10521,30 @@ int main(int argc, char** argv) {
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
+#if defined(STRATA_HAVE_DFLASH2)
+        // [claude] df2q4: DFlash2 in the serve loop (one card, one request at a time; the load gate refused every other layout).  The
+        // drafter binds to the target's head and embedding, captures its round graphs on the verifier's tap buffer, and the prompt path
+        // stages its taps; anything that fails here leaves the MTP drafting, as in the CLI run.  (TP: after the pair's verifiers, below.)
+        if (use_df2 && !tp_on) {
+            std::string why_not;
+            if (!ver.tapping()) why_not = "the verifier cannot tap this layout";
+            else if (!df2.bind(wt, &native_head, df2_vocab_path(), why_not) ||
+                     !df2.prepare(ver.tap_dev(), why_not) ||
+                     !sp.reserve_taps((int64_t) df2.tap_layers().size(), 2048, g.n_embd, why_not)) {
+                if (why_not.empty()) why_not = "the drafter did not start";
+            }
+            if (!why_not.empty()) {
+                std::fprintf(stderr, "strata serve: --draft dflash2: %s; %s\n", why_not.c_str(),
+                             df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP drafts instead");
+                if (df2_solo) return 1;
+                use_df2 = false;
+            } else {   // (the prompt path's on_taps is set per request, with the request's tokens)
+                std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, tap %s, graphs captured in %.0f ms), %s\n",
+                             o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output", df2.ms_capture,
+                             df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
+            }
+        }
+#endif
         auto free_slot_mtp_rows = [](float* p) { if (p != nullptr) (void) cudaFree(p); };
         std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
         if (batch_mtp) {
@@ -9786,6 +10629,14 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 if (tp_head_row0 > 0) tpv[r].set_tp_head_split(r == 0 ? &tp_head_half : nullptr, tp_head_row0);
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (tp_head_row0 > 0) tpv[r].tp_hs_init();   // [claude] q4tp2: the whole head again for a sampled window
+#endif
+#if defined(STRATA_HAVE_DFLASH2)
+                // [claude] df2q4 TP: the head card's verifier taps for the drafter.  Both cards hold every hyper-connection stream in full (the
+                // block outputs are exchanged every layer), so its `mixed` rows are the whole attention input, as on one card.
+                if (use_df2 && r == 1) tpv[r].set_taps(df2.tap_layers(), o.draft_tap_block);
+#endif
                 strata::core::VerifyHits hits_r = vh;
                 if (r == 1) {
                     hits_r.d_res = gs.d_res;
@@ -9816,9 +10667,87 @@ int main(int argc, char** argv) {
             tp_drive.plan[1] = tpv[1].plan_sink();
             if (tp2) tp_drive.n = 1;   // every layer's rings are card 0's (its cache, its plan sink)
             if (use_mtp) mtp.set_source_R(tpv[0].final_R_all());   // the head card's rows (forwarded to it)
+#if defined(STRATA_HAVE_DFLASH2)
+            // [claude] df2q4 TP: the drafter on the head card binds to that card's head, captures its rounds on tpv[1]'s taps, and the
+            // two stages' prompt paths stage their own layers' taps (set_tap_partial; put together by df2_col per request)
+            if (use_df2) {
+                const strata::core::OnDevice on_h(tp_dev[1]);
+                std::string why_not;
+                if (df2.device() != tp_dev[1]) why_not = "the drafter is not on the head card";
+                else if (!tpv[1].tapping()) why_not = "the head card's verifier cannot tap";
+                else if (!df2.bind(wt, &gs.head, df2_vocab_path(), why_not) || !df2.prepare(tpv[1].tap_dev(), why_not) ||
+                         !df2_col.init((int) df2.tap_layers().size(), g.n_embd, tp_dev[1], why_not)) {
+                    if (why_not.empty()) why_not = "the drafter did not start";
+                }
+                for (int k = 0; k < 2 && why_not.empty(); ++k) {
+                    strata::prefill::Prefill& pk = k == 0 ? sp : gs.sp;
+                    const strata::core::OnDevice on_k(tp_dev[k]);
+                    pk.set_tap_partial(true);
+                    if (!pk.reserve_taps((int64_t) df2.tap_layers().size(), 2048, g.n_embd, why_not) && why_not.empty())
+                        why_not = "the prompt tap staging does not fit";
+                }
+                if (!why_not.empty()) {
+                    std::fprintf(stderr, "strata serve: --draft dflash2 (tensor parallel): %s; %s\n", why_not.c_str(),
+                                 df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP drafts instead");
+                    if (df2_solo) return 1;
+                    use_df2 = false;
+                } else {
+                    std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, tap %s, graphs captured in %.0f ms) on CUDA%d, the head card of "
+                                         "the tensor-parallel pair, %s\n", o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output",
+                                 df2.ms_capture, tp_dev[1], df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
+#if __has_include("strata/core/geometry_selected.hpp")
+                    // [claude] q4tp2: the draft head's vocabulary rows [V/2, V) on the other card (its copy of those rows, shared with
+                    // STRATA_TP_HEAD_SPLIT's), the rest here, the top-16 partials merged here - the same drafts, ~0.35 ms less a round
+                    // (Dflash2Drafter::set_head_peer).  STRATA_DF2_HEAD_SPLIT=0: the head on this card alone, as before.
+                    static const bool df2_hs_env = [] { const char* v = std::getenv("STRATA_DF2_HEAD_SPLIT"); return v == nullptr || v[0] != '0'; }();
+                    if (df2_hs_env && gs.head.loaded()) {
+                        // [claude] q4tp2 + q4lat's prefix head: per row set (the round's usual head: the prefix, or the whole head; the
+                        // prefix's whole-head rounds) the other card's rows [row0, R) from the middle top-k block edge - the whole head's
+                        // are tp_head_half's (STRATA_TP_HEAD_SPLIT's copy) when they start there, other ranges load here
+                        const int64_t V = gs.head.rows();
+                        std::string hs_err;
+                        const void* hw[2] = {nullptr, nullptr};
+                        double mib = 0;
+                        std::string ranges;
+                        for (int f = 0; f < 2 && hs_err.empty(); ++f) {
+                            const int64_t R = df2.draft_head_rows(f);
+                            if (R <= 0) continue;
+                            const int64_t row0 = strata::core::Dflash2Drafter::draft_head_row0(R);
+                            const strata::core::OnDevice on0(tp_dev[0]);
+                            strata::core::NativeHead* src = nullptr;
+                            if (R == V && (!tp_head_half.loaded() || tp_head_row0 == row0)) {
+                                if (!tp_head_half.loaded() && !tp_head_half.load_rows(o.native_head_shards, g.n_embd, V, row0, V, hs_err) && hs_err.empty())
+                                    hs_err = "the head rows did not load";
+                                src = &tp_head_half;
+                            } else {
+                                df2_head_part[f] = std::make_unique<strata::core::NativeHead>();
+                                if (!df2_head_part[f]->load_rows(o.native_head_shards, g.n_embd, V, row0, R, hs_err) && hs_err.empty())
+                                    hs_err = "the head rows did not load";
+                                src = df2_head_part[f].get();
+                            }
+                            if (hs_err.empty()) {
+                                hw[f] = src->weights();
+                                if (src != &tp_head_half || f == 0) mib += (double) src->weight_bytes() / 1048576.0;
+                                char b[96];
+                                std::snprintf(b, sizeof b, "%s[%lld, %lld) of %lld", ranges.empty() ? "" : " / ", (long long) row0, (long long) R, (long long) R);
+                                ranges += b;
+                            }
+                        }
+                        if (hs_err.empty() && df2.set_head_peer(tp_dev[0], gs.head.type(), hw, hs_err))
+                            std::fprintf(stderr, "strata serve: DFlash2 draft head split: CUDA%d vocabulary rows %s (%.0f MiB here), CUDA%d the rest, the "
+                                                 "top-16 merged on CUDA%d (STRATA_DF2_HEAD_SPLIT=0: off)\n", tp_dev[0], ranges.c_str(), mib, tp_dev[1], tp_dev[1]);
+                        else
+                            std::fprintf(stderr, "strata serve: DFlash2 draft head split: off (%s)\n", hs_err.c_str());
+                    }
+#endif
+                }
+            }
+#endif
         }
         void* const tp_pool_user = tp_on ? (void*) &tp_drive : win_pool_user;
         strata::core::Verifier& dv = tp_on ? tpv[0] : ver;   // TENSOR PARALLEL: the pair's verifier runs the windows
+        strata::core::Verifier& df2v = tp_on ? tpv[1] : ver;   // [claude] df2q4: the verifier whose taps the drafter reads (TP: the head card's)
+        (void) df2v;
         void* const dv_pool_user = tp_on ? tp_pool_user : win_pool_user;
         // where the conversation's state is: the stages' sessions (the prompt path), or the TP sessions (the windows);
         // tp_to moves it when the next step needs it on the other side (tp_state_move)
@@ -9841,6 +10770,9 @@ int main(int argc, char** argv) {
         // site; cleared by every other move and every call that keeps the state on the stages (a batched part writes
         // them), and at each request's start
         int64_t tp_clean_cells = -1;
+        // [claude] head split (phase3 followup, review-fable-round4 section 3): set by the head split right before the
+        // batched sub-part's tp_to(false, ...) - a no-op there, which would clear the credit; that one call keeps it
+        bool tp_keep_clean_once = false;
         std::string tp_pre_err;
         auto tp_pre_join = [&]() -> int64_t {   // the precopy's pages (0: none, or it failed)
             if (tp_pre_th.joinable()) tp_pre_th.join();
@@ -9852,7 +10784,12 @@ int main(int argc, char** argv) {
             return p;
         };
         auto tp_to = [&](bool want_tp, int64_t cells, std::string& e) -> bool {
-            if (!tp_on || tp_state_tp == want_tp) { if (tp_on && !want_tp) { tp_pre_join(); tp_clean_cells = -1; } return true; }
+            if (!tp_on || tp_state_tp == want_tp) {
+                if (tp_on && !want_tp) { tp_pre_join(); if (!tp_keep_clean_once) tp_clean_cells = -1; }
+                tp_keep_clean_once = false;
+                return true;
+            }
+            tp_keep_clean_once = false;
             strata::core::SessionState* sst[2] = {&ss, &stages[0]->ss};
             const int sdev[2] = {0, stages[0]->dev};
             const int64_t slb[2] = {0, split_at[0]};
@@ -9869,6 +10806,21 @@ int main(int argc, char** argv) {
             tp_clean_cells = -1;
             const int64_t skip = want_tp ? std::max(pre, clean) : (tp_back_skip_env && tp_moved_cells > 0 && PSc > 0 ? tp_moved_cells / PSc : 0);
             if (!strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip)) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude] q4pf3: resident K/V in a shared arena - the foreign session (run_tp) wrote over the TP session's
+            // page tables, which tp_state_move does not copy for a resident layer: the identity again
+            if (want_tp && g_dp_resident && (dp_shared[0] || dp_shared[1])) {
+                for (int r = 0; r < 2; ++r) {
+                    const strata::core::OnDevice on(tp_dev[r]);
+                    strata::core::SessionState& T = tp_ss[r];
+                    for (int64_t q = T.qsa_ord0; q < T.qsa_ord0 + T.qsa_alloc; ++q)
+                        if (T.qsa_states[q].kv_mode == 0)
+                            strata::kernels::kv_ring_table(T.qsa_states[q].page_table, T.qsa_states[q].n_pages,
+                                                           T.qsa_states[q].n_slots, nullptr);
+                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "tensor parallel: the TP page tables"; return false; }
+                }
+            }
+#endif
             tp_moved_cells = want_tp ? cells : -1;
             tp_state_tp = want_tp;
             static const bool tp_say = std::getenv("STRATA_TP_TIMING") != nullptr;
@@ -9882,18 +10834,38 @@ int main(int argc, char** argv) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
-        {   // --pcie-frac 0 on one card: the pool never plans a PCIe share, so the window graph leaves that path out
+        // --pcie-frac 0: the pool never plans a PCIe share, so the window graphs leave that path out.  #23: a request can set
+        // a share of its own (the `pcie_frac` tuning key), and then the pool DOES plan one - the windows must carry the path
+        // again or that share's rows are never computed and the reply is silently wrong.  So the choice is made again per
+        // request (below); Verifier::set_pcie_off drops the graphs captured with the other shape, which costs a capture of
+        // each window shape only when the share crosses 0.  Without the key the value never changes and nothing is dropped.
+        // Returns whether the windows leave the path out (true also when a switch back could not be made: the caller then
+        // plans no share).
+        const bool pcie_off_blocked = [] {
             const char* po = std::getenv("STRATA_PCIE_OFF");
-            const bool off = o.pcie_frac == 0.0 && !o.pcie_frac_auto && o.peer_device < 0 &&
-                             !(po != nullptr && po[0] == '0');
-            ver.set_pcie_off(off);
-            // a layer split: every stage's verifiers (and the pipelined odd windows'), as the pool plans no PCIe share there
+            return po != nullptr && po[0] == '0';
+        }();
+        auto apply_pcie_off = [&](double frac) {
+            // off when the share rounds to no rows (as pcie_num does): a share under 1/512 plans none either
+            const bool want = (int) (frac * 256.0 + 0.5) <= 0 && !o.pcie_frac_auto && o.peer_device < 0 && !pcie_off_blocked;
+            bool off_any = false;
+            auto one = [&](strata::core::Verifier& v) {
+                std::string e;
+                if (!v.set_pcie_off(want, &e))
+                    std::fprintf(stderr, "strata serve: the PCIe share path could not be switched %s: %s\n", want ? "off" : "on",
+                                 e.c_str());
+                off_any = off_any || v.pcie_off();
+            };
+            one(ver);
+            // a layer split: every stage's verifiers (and the pipelined odd windows'), as the pool plans one share for all
             for (int st = 0; st < n_stages && n_stages > 1; ++st) {
-                stage_ver(st).set_pcie_off(off);
-                if (pipe) stage_ver_p(st, 1).set_pcie_off(off);
+                one(stage_ver(st));
+                if (pipe) one(stage_ver_p(st, 1));
             }
-            if (off) std::fprintf(stderr, "strata generate: --pcie-frac 0: the verify windows skip the PCIe share path\n");
-        }
+            return off_any;
+        };
+        if (apply_pcie_off(o.pcie_frac))
+            std::fprintf(stderr, "strata generate: --pcie-frac 0: the verify windows skip the PCIe share path\n");
         // --pipeline-windows 2: stage 0's GDN state before a speculative commit, restored when the guess was wrong.
         // Window W reads the state its snapshot must hold and no window writes it (only commits do), so it is copied
         // on a side stream while W runs, into the buffer of W's parity, and only W's speculative commit waits for it
@@ -10168,7 +11140,12 @@ int main(int argc, char** argv) {
                 ~MergeBack() { if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
             } merge_back{cs, checks, n_st > 0};
             const strata::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
-            auto reuse = conversations.take_reuse();
+            const int64_t retained_n = conversations.retained_tokens();
+            auto reuse = conversations.take_reuse_for(live);   // never another conversation's K/V
+            if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
+                std::fprintf(stderr, "strata serve: conversation cache: retained K/V reused for %lld of its %lld tokens "
+                                     "(the rest is not this conversation's)\n", (long long) reuse.unchanged_tokens,
+                             (long long) retained_n);
             std::vector<strata::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
             stage_reuse.resize(n_st);
             reuse.stages.clear();
@@ -11106,6 +12083,7 @@ int main(int argc, char** argv) {
                 ++joined;
             }
             late.swap(keep);   // (the parts not joined were moved into `keep`: back, whether any joined or not)
+            if (late.empty()) strata::core::conversation_checkpoint_release_held(strata::core::CkptRelease::late_join_done);   // P1: after the last late join
             if (joined == 0) return;
             if (late_tr) {
                 std::fprintf(stderr, "strata trace: late join %zu parts %zu rows at window %lld, %zu parts left\n", joined,
@@ -11966,11 +12944,26 @@ int main(int argc, char** argv) {
             st->cv.notify_one();
         }).detach();
         auto next_line = [&](std::string& out) -> bool {
+            // [claude] rev 5 apply (review 14 F4): the injected probe lines are counted HERE, where they are popped (they sit at the
+            // front, nothing else is pushed there), so finalize runs before the first line after them whatever each request did.
+            // Past the deadline the probes not yet run are dropped and finalize runs with the reads counted so far.
+            if (g_shadow.self_probe && g_shadow.finalize) {
+                bool fin = g_shadow.probes_queued == 0;
+                if (!fin && std::chrono::steady_clock::now() > g_shadow.deadline) {
+                    std::lock_guard<std::mutex> lk(in_mu);
+                    for (; g_shadow.probes_queued > 0 && !in_lines.empty(); --g_shadow.probes_queued) in_lines.pop_front();
+                    g_shadow.probes_queued = 0;
+                    g_shadow.timed_out = fin = true;
+                }
+                if (fin) g_shadow.finalize();
+            }
+            g_shadow.own_line = false;
             std::unique_lock<std::mutex> lk(in_mu);
             in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
             if (in_lines.empty()) return false;
             out = std::move(in_lines.front());
             in_lines.pop_front();
+            if (g_shadow.self_probe && g_shadow.probes_queued > 0) { --g_shadow.probes_queued; ++g_shadow.probe_requests; g_shadow.own_line = true; }
             return true;
         };
         sp.should_stop = [&] { return stop_req.load(); };
@@ -11991,19 +12984,21 @@ int main(int argc, char** argv) {
         const bool trace = std::getenv("STRATA_TRACE") != nullptr;
         auto tr = [&](const char* what, long long a = -1, long long b = -1) {
             if (!trace) return;
-            static const Clock::time_point tr0 = Clock::now();
-            std::fprintf(stderr, "strata trace: %s %lld %lld @%.1f ms\n", what, a, b,
-                         std::chrono::duration<double, std::milli>(Clock::now() - tr0).count());
+            // (d trace, exitfix-20261121) the stamps' origin is the shared trace clock (trace_clock.hpp), so the checkpoint
+            // copy and latch lines stamp on the same clock; its origin is fixed at its first use, as tr0 was
+            std::fprintf(stderr, "strata trace: %s %lld %lld @%.1f ms\n", what, a, b, strata::core::trace_ms());
             std::fflush(stderr);
         };
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
             // and a page-in while the verify graph spins on a host flag stalls the request for good
             size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            const bool mem_ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;   // [claude] review 15 S3: the planner's cache needs a real reading
+            if (!mem_ok) (void) cudaGetLastError();
             // below ~256 MiB a later allocation (a first-used window's buffers, the desktop, another program) can make
             // the driver page GPU memory, and a verify graph spinning on a host flag then never finishes
             const int64_t free_mib = (int64_t) (free_b >> 20);
+            g_shadow.free_mib = mem_ok ? free_mib : -1;   // [claude] planner: part of the derived-X cache key (-1: the query failed)
             if (free_mib >= 256) {
                 std::fprintf(stderr, "strata serve: %lld MiB of VRAM free with everything loaded\n", (long long) free_mib);
 #ifdef _WIN32
@@ -12058,6 +13053,78 @@ int main(int argc, char** argv) {
                                  (long long) (later_reserve + 768 - sf_mib));
             }
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4pf2-20261206 PROMPT POOL: tensor parallel by id deals each card half of EVERY layer's experts, but the
+        // prompt is read layer split (stage 0 on CUDA0, layers [0, split); stage 1 on CUDA1, the rest), so each stage
+        // streamed the other half of its own layers from the host in every chunk (q4_lite, 4096-token chunks: 2560
+        // experts ~4.7 GiB a card a chunk at ~14 GB/s - the TP config's prompt 28% below the plain layer split).  A
+        // card with the room keeps a prompt-only copy of those experts in VRAM: decode never sees them (its tables
+        // and caches are unchanged), the prompt path reads them as resident (Prefill::set_prompt_pool).  The room left
+        // after it: at least max(1536 MiB, 3 x --vram-reserve-mib).  STRATA_TP_PROMPT_POOL=0: off (the A/B).
+        if (tp2 && stages.size() == 1 && !host_res.empty() && !host_res1.empty() && srcp != nullptr) {
+            static const bool pool_on = [] { const char* v = std::getenv("STRATA_TP_PROMPT_POOL"); return v == nullptr || v[0] != '0'; }();
+            const strata::kernels::cpu::ExpertLayout& play = strata::kernels::cpu::expert_layout();
+            for (int c = 0; pool_on && c < 2; ++c) {
+                strata::prefill::Prefill& psp = c == 0 ? sp : stages[0]->sp;
+                const std::vector<int32_t>& tbl = c == 0 ? host_res : host_res1;
+                const int64_t lb = c == 0 ? 0 : split_at[0], le = c == 0 ? split_at[0] : g.n_layers;
+                int dev = stages[0]->dev;
+                if (c == 0 && cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); continue; }   // the main card: current here
+                const strata::core::OnDevice on(c == 0 ? -1 : dev);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                const int64_t keep = std::max<int64_t>(1536ll << 20, 3ll * ((int64_t) o.vram_reserve_mib << 20));
+                int64_t room = (int64_t) fb - keep;
+                std::vector<int32_t> map(tbl.size(), -1);
+                std::vector<std::pair<int64_t, int64_t>> take;   // (pair index, byte offset)
+                int64_t bytes = 0, missing = 0;
+                for (int64_t l = lb; l < le; ++l) {
+                    const int64_t nb = ((int64_t) play.blob_bytes(l) + 255) / 256 * 256;
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const size_t i = (size_t) (l * g.n_expert + e);
+                        if (tbl[i] >= 0) continue;
+                        ++missing;
+                        if (bytes + nb > room) continue;
+                        take.emplace_back((int64_t) i, bytes);
+                        bytes += nb;
+                    }
+                }
+                if (take.empty()) {
+                    if (missing > 0)
+                        std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: no room for its stage's %lld other experts "
+                                             "(%.2f GiB free)\n", dev, (long long) missing, (double) fb / 1073741824.0);
+                    continue;
+                }
+                uint8_t* base = nullptr;
+                if (cudaMalloc((void**) &base, (size_t) bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: %.2f GiB did not allocate\n", dev, (double) bytes / 1073741824.0);
+                    continue;
+                }
+                std::vector<const uint8_t*> ptrs;
+                ptrs.reserve(take.size());
+                bool ok = true;
+                for (const auto& [i, off] : take) {
+                    const int64_t l = i / g.n_expert, e = i % g.n_expert;
+                    const uint8_t* b = srcp->blob_stable(l, e);
+                    if (b == nullptr || cudaMemcpy(base + off, b, (size_t) play.blob_bytes(l), cudaMemcpyHostToDevice) != cudaSuccess) { ok = false; break; }
+                    map[(size_t) i] = (int32_t) ptrs.size();
+                    ptrs.push_back(base + off);
+                }
+                if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    cudaFree(base);
+                    std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: the copy failed; off\n", dev);
+                    continue;
+                }
+                psp.set_prompt_pool(std::move(map), std::move(ptrs));
+                std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: %lld of its stage's (layers [%lld, %lld)) %lld other experts "
+                                     "in %.2f GiB of VRAM for the layer split prompt (STRATA_TP_PROMPT_POOL=0: off); %.2f GiB left free\n",
+                             dev, (long long) psp.prompt_pool_size(), (long long) lb, (long long) le, (long long) missing,
+                             (double) bytes / 1073741824.0, (double) ((int64_t) fb - bytes) / 1073741824.0);
+            }
+        }
+#endif
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;
@@ -12169,9 +13236,232 @@ int main(int argc, char** argv) {
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
 #if defined(STRATA_USE_HIP)
+        // (d) exitfix-20261121 (council-20261121 "Final design, topic 2"): what the first save and the first restore made on
+        // first use is made here, on the threads that issue those copies, so the first requests do not pay for it: each
+        // device's staging area 0 at its session's exact save size, its helper thread, its bounce buffers and events, and the
+        // issuing threads' private copy streams (thread-local: the main thread for every device - the sequential save and
+        // every restore select the stage's device on it - and, with STRATA_CKPT_THREADS, each stage's save thread).
+        // Area 1 stays lazy.  Only when a checkpoint can be saved (checkpoint_at's predicate).  A part that fails is made
+        // on first use as before (one line).  Before the lock line, so these pinned blocks are in its count and VmLck.
+        // STRATA_TEST_CKPT_EAGER=0 (tests only): skipped, the copies set up on first use as in headp1 (one trace line)
+        if (o.prompt_cache > 0 && !ckpt_eager_env() && std::getenv("STRATA_TRACE") != nullptr)
+            std::fprintf(stderr, "strata trace: checkpoint copy setup at load: off (STRATA_TEST_CKPT_EAGER=0), set up on first use\n");
+        if (o.prompt_cache > 0 && ckpt_eager_env()) {
+            const Clock::time_point e0 = Clock::now();
+            int prepared = 0;
+            std::string area0;   // the bytes of each device's staging area 0, in the trace line
+            auto prepare_on = [&](int dev, const strata::core::SessionState& pss) {   // dev < 0: the thread's current device
+                const strata::core::OnDevice on(dev);
+                int cur = -1;
+                std::string pe;
+                if (dev >= 0 && (cudaGetDevice(&cur) != cudaSuccess || cur != dev)) {   // OnDevice does not report a failed selection
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "strata serve: checkpoint copy setup at load: device %d could not be selected; "
+                                         "its copies set up on first use\n", dev);
+                    return;
+                }
+                size_t a0 = 0;
+                if (!strata::core::conversation_checkpoint_prepare(pss, g, pe, &a0))
+                    std::fprintf(stderr, "strata serve: checkpoint copy setup at load (device %d): %s; set up on first use\n",
+                                 dev, pe.c_str());
+                else
+                    ++prepared;
+                int adev = dev;
+                if (adev < 0) (void) cudaGetDevice(&adev);
+                area0 += (area0.empty() ? "" : ", ") + std::string("device ") + std::to_string(adev) + " " + std::to_string(a0);
+            };
+            prepare_on(-1, ss);
+            for (auto& st : stages) prepare_on(st->dev, st->ss);
+            if (ckpt_threads_env() && !stages.empty()) {
+                std::mutex pmu;
+                const std::function<void(size_t)> job = [&](size_t k) {
+                    if (k == 0) return;   // the main thread: done above
+                    std::lock_guard<std::mutex> lk(pmu);   // (prepare_on counts)
+                    prepare_on(stages[k - 1]->dev, stages[k - 1]->ss);
+                };
+                ckpt_threads.run(stages.size() + 1, job);   // starts the save threads now, as a first save would
+            }
+            if (ckpt_trace)
+                std::fprintf(stderr, "strata trace: checkpoint copy setup at load: %d part(s), %.1f ms, staging area 0 bytes: %s\n",
+                             prepared, std::chrono::duration<double, std::milli>(Clock::now() - e0).count(), area0.c_str());
+        }
         ::strata::hip_compat::host_lock_report("at READY");   // the one host memory lock line (hip_compat/host_lock.hpp)
 #endif
-        std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
+        // [claude] planner rev 5 apply (review 13): with --planner the engine reads the pack's canned start prompts BEFORE it says
+        // READY - injected into its own command queue (8 GEN lines: 64 tokens each, no checkpoint, the pack's forced limit, PLAN_PROBE),
+        // their output to /dev/null - then derives, applies, and only then prints READY.  The server sees one READY, later.
+        char ready_buf[64];
+        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP
+        // [claude] planner9 (results/planner-20261112/next/q4r1/tau/design-planner9.md, fix 1): the start-up loan was sized with the
+        // staged limit configured at start (3072 keyless); production sizes it with its key (8705).  Once the planner has applied
+        // its limit, the start-up loan and the prompt path's layout are sized again exactly as start-up does it (the last
+        // part_slots(chunk) slots, Prefill laid out over them at the applied limit) - before READY, so the engine at READY holds the
+        // loan and layout production starts with.  Nothing when the layout already has this limit (the key present: level 1).
+        g_shadow.after_apply = [&]() {
+            static const bool off = [] { const char* v = std::getenv("STRATA_TEST_LOAN_RESIZE"); return v != nullptr && v[0] == '0'; }();
+            if (off || pf_parts.size() != 1 || pf_parts[0].first < 0 || o.prefill_head_alias || pf_parts[0].sp == nullptr) return;
+            // review-fable-planner9 condition 1: the start reads leave their part's forced limit (PLAN_STAGED_MAX 16641) in
+            // g_stream_min_part; cleared here, so the loan is sized at the limit planner_report just applied (legacy_stream_min)
+            strata::prefill::Prefill::set_part_stream_min(0);
+            PfPart& p = pf_parts[0];
+            const int64_t smin = strata::prefill::Prefill::stream_all_min_tokens();
+            if (!strata::program::probe_restore::loan_resize_needed(p.sp->layout_stream_min(), smin, p.first_now, p.first)) return;
+            const int64_t live = p.cache->slots(), was = live - p.first;
+            const int64_t k = part_slots(p, o.prefill_chunk);
+            if (k <= 0 || k + 128 > live || (o.prefill_auto && k * 100 > kAutoLendPct * live)) {
+                std::fprintf(stderr, "strata serve: WARNING: the start-up loan stays at %lld slots: a %lld-token chunk needs %lld at the staged limit %lld\n",
+                             (long long) was, (long long) o.prefill_chunk, (long long) k, (long long) smin);
+                return;
+            }
+            if (!p.lent.empty()) {   // between requests every loan has been given back (refilled); a loan still out: leave it
+                std::fprintf(stderr, "strata serve: WARNING: the start-up loan stays at %lld slots: %zu rows are still lent\n", (long long) was, p.lent.size());
+                return;
+            }
+            const int32_t first = (int32_t) (live - k);
+            std::string re;
+            if (!p.sp->relayout(o.prefill_chunk, p.cache->device_slot(first), part_bytes(p, first), re)) {
+                std::fprintf(stderr, "strata serve: WARNING: the start-up loan stays at %lld slots (relayout: %s)\n", (long long) was, re.c_str());
+                return;
+            }
+            p.first = first;
+            p.first_now = first;
+            lend_first = first;
+            borrow = xcache.device_slot(first);
+            borrow_bytes = part_bytes(p, first);
+            std::fprintf(stderr, "strata serve: the prompt path borrows %lld CUDA0 cache slots (%.2f GiB), sized again for the staged limit %lld "
+                                 "the planner applied (was %lld)\n", (long long) k, (double) borrow_bytes / 1073741824.0, (long long) smin, (long long) was);
+        };
+        bool probing = false;
+        std::string no_probe;   // review 14 F2: why an eligible --planner load runs no probes
+        bool cache_hit = false;
+        strata::program::planner_c::CacheEntry xc;
+        if (g_shadow.on && g_shadow.apply) {
+            // the derived-X cache: a hit applies the stored X with no start reads.  Free VRAM after load in 32 MiB buckets (39 loads
+            // per quant on apply2 + apply20: the same MiB every load, so a bucket edge is crossed only by a real change of reserve)
+            // host-local and never in the source tree: the directory of the engine's own log (its stderr, when that is a file - the
+            // launcher's state/logs/<profile>-<port>.log in production), named after the pack.  No log file: no cache, every load reads.
+            g_shadow.xcache_path.clear();
+#if !defined(_WIN32)
+            {
+                struct stat sb{};
+                char lp[4096];
+                const ssize_t ln = fstat(2, &sb) == 0 && S_ISREG(sb.st_mode) ? readlink("/proc/self/fd/2", lp, sizeof lp - 1) : -1;
+                if (ln > 0 && lp[0] == '/') {
+                    const std::string logp(lp, (size_t) ln), pk = !o.planner.empty() ? o.planner : o.planner_shadow;
+                    const size_t a = logp.find_last_of('/'), b = pk.find_last_of('/');
+                    // review 15 S1: one file per table AND card, so a one-card profile that alternates cards keeps both records;
+                    // review 16 S8: and per variant (the key's args_env hash: the arguments and environment), so two variants of one entry
+                    // (--vision or not, two contexts) keep a record each instead of overwriting each other.  Boot id and kernel are NOT in
+                    // the name: a reboot overwrites the record (the key's boot= field still makes the first load of a boot a miss)
+                    g_shadow.xcache_path = logp.substr(0, a) + "/" + (b == std::string::npos ? pk : pk.substr(b + 1)) + "." + g_shadow.pci + "." +
+                                           (g_shadow.args_env.empty() ? std::string("noargs") : g_shadow.args_env.substr(0, 8)) + ".x-cache";
+                }
+            }
+#endif
+            g_shadow.xcache_key = g_shadow.key + " vram_free_mib32=" + (g_shadow.free_mib >= 0 ? std::to_string(g_shadow.free_mib / 32 * 32) : std::string("unknown"));
+            std::string why = "stderr is not a log file: no host-local cache directory";
+            if (g_shadow.free_mib < 0 && !g_shadow.xcache_path.empty()) { g_shadow.xcache_path.clear(); why = "free VRAM after load unknown (the query failed): no cache"; }   // review 15 S3
+            cache_hit = !g_shadow.xcache_path.empty() &&
+                        strata::program::planner_c::cache_read(g_shadow.xcache_path, g_shadow.xcache_key, g_shadow.facts.bw, strata::program::planner_c::kCacheBwTol,
+                                                               g_shadow.pack, xc, why);
+            g_shadow.cache_note = (cache_hit ? "cache hit (" + g_shadow.xcache_path + ")" : "cache miss (" + why + ")") +
+                                  "; free VRAM " + std::to_string((long long) g_shadow.free_mib) + " MiB after load";
+            if (cache_hit) no_probe = "cache hit";
+        }
+        if (g_shadow.on && g_shadow.apply && !cache_hit && g_shadow.pack.probe_tokens.empty()) no_probe = "the pack has no probe_tokens";
+        if (g_shadow.on && g_shadow.apply && !cache_hit && !g_shadow.pack.probe_tokens.empty()) {
+            std::fflush(stdout);
+            // review 14 F5: mute stdout only when it can be restored - a failed dup/open/dup2 skips the probes (logged)
+            const int sv = dup(1);
+            const int dn = sv >= 0 ? open("/dev/null", O_WRONLY) : -1;
+            const bool muted = dn >= 0 && dup2(dn, 1) >= 0;
+            const int mute_errno = errno;
+            if (dn >= 0) close(dn);
+            if (!muted) {
+                if (sv >= 0) close(sv);
+                no_probe = std::string("stdout could not be muted for the probes (") + (sv < 0 ? "dup" : dn < 0 ? "open /dev/null" : "dup2") +
+                           ": " + std::strerror(mute_errno) + ")";
+                std::fprintf(stderr, "strata planner: probes SKIPPED: %s\n", no_probe.c_str());
+            } else {
+                probing = true;
+                g_shadow.saved_stdout = sv;
+                g_shadow.ready_line = ready_buf;
+                g_shadow.self_probe = true;
+                g_shadow.probes_queued = 8;
+                strata::program::planner_c::vmstat_read(g_shadow.vm0[0], g_shadow.vm0[1]);   // review 16 S9
+                g_shadow.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);   // review 14 F4
+            }
+        }
+        if (probing) {
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                for (int i = 0; i < 8; ++i) {
+                    const std::vector<int32_t>& ids = g_shadow.pack.probe_tokens[(size_t) i % g_shadow.pack.probe_tokens.size()];
+                    // 64 answer tokens, as the harness's start reads the rule was frozen on: their decode windows let the adaptive
+                    // expert tier settle between reads.  ckpt=0 sets no turn boundary (turn_at = -1), so the probe reads its 2047
+                    // conditioning tokens in ONE part; the harness's reads split at the last turn boundary (2041, then 6 through the
+                    // windows).  Review 14 F3: kept as it is - this sequence is the engine's own start statistic (apply20 + the pilot).
+                    std::string ln = "GEN 64 ckpt=0 env=PLAN_STAGED_MAX:" + std::to_string(g_shadow.pack.start_limit) + ",PLAN_PROBE:1 ";
+                    for (size_t j = 0; j < ids.size(); ++j) { if (j) ln += ','; ln += std::to_string(ids[j]); }
+                    in_lines.push_front(ln);   // ahead of anything the server sent (it waits for READY first)
+                }
+                // push_front reverses them: with the pack's 3 variants they run in the order 1,0,2,1,0,2,1,0 (i % 3 reversed), not
+                // the harness's 0,1,2,0,1,2,0,1; reads 4-8 use the same variants the same number of times
+            }
+            in_cv.notify_one();
+            g_shadow.finalize = []() {
+                namespace PC = strata::program::planner_c;
+                if (!g_shadow.self_probe) return;
+                g_shadow.self_probe = false;
+                PC::Result r = PC::derive(g_shadow.pack, g_shadow.facts, g_shadow.reads, g_shadow.configured);
+                g_shadow.bracket = PC::bracket(g_shadow.pack, g_shadow.facts, g_shadow.reads, r);   // review 16 D8 (off when r has no X)
+                {   // review 16 S9: swap-ins and major faults across the probe window (the reads' disturbance, for the record)
+                    long long sw = -1, mf = -1;
+                    char vb[160] = "";
+                    if (PC::vmstat_read(sw, mf) && g_shadow.vm0[0] >= 0)
+                        std::snprintf(vb, sizeof vb, "vmstat over the probes: pswpin +%lld pgmajfault +%lld", sw - g_shadow.vm0[0], mf - g_shadow.vm0[1]);
+                    else std::snprintf(vb, sizeof vb, "vmstat over the probes: unknown");
+                    g_shadow.cache_note += std::string("; ") + vb;
+                }
+                // [claude] q4r1 (probe_restore.hpp; review-fable-design condition 8): after derive, bracket and the vmstat record,
+                // before the cache write and READY - the reads are counted and derived, so nothing here can change X; the decode
+                // state they left (residency, routing counts, draft policy, PLE rows) goes back to what it was before them
+                if (g_shadow.restore) g_shadow.restore();
+                if (g_shadow.timed_out)
+                    r.why += std::string(r.why.empty() ? "" : "; ") + "the 120 s probe deadline passed after " + std::to_string(g_shadow.probe_requests) + " probes";
+                g_shadow.done = true;
+                std::fflush(stdout);
+                if (g_shadow.saved_stdout >= 0) { dup2(g_shadow.saved_stdout, 1); close(g_shadow.saved_stdout); g_shadow.saved_stdout = -1; }
+                if (r.derived && g_shadow.reads.size() == 8 && !g_shadow.timed_out && !g_shadow.xcache_path.empty()) {   // the derived-X cache: only a full 8-read derivation
+                    std::string unstable;   // review 15 D5: ... and only an X the rule keeps at start +-10 ms and M1 +-0.25%
+                    if (!g_shadow.m1_settled) {   // review 17c D11: ... and only from a load whose M1 settled (no record carries a disturbed M1)
+                        g_shadow.cache_note += "; X not cached (M1 not settled)";
+                    } else if (!g_shadow.bracket.closed()) {   // review 16 D9: ... and only when X_med = X_lo = X_ref (the reads agree with the reference)
+                        g_shadow.cache_note += "; X not cached (" + g_shadow.bracket.open_why() + ")";
+                    } else if (!PC::stable_X(g_shadow.pack, g_shadow.facts, r, g_shadow.configured, unstable)) {
+                        g_shadow.cache_note += "; X not cached (unstable: " + unstable + ")";
+                    } else {
+                        PC::CacheEntry e; e.X = g_shadow.bracket.X; e.start_ms = r.start_ms; e.bw = g_shadow.facts.bw; e.reads = 8;   // closed: = X_med
+                        std::string err;
+                        g_shadow.cache_note += PC::cache_write(g_shadow.xcache_path, g_shadow.xcache_key, e, std::to_string((long long) getpid()), err)
+                                                   ? "; X written to the cache" : "; cache NOT written: " + err;
+                    }
+                }
+                planner_report(&g_shadow.pack, r);
+                std::fputs(g_shadow.ready_line.c_str(), stdout);
+                std::fflush(stdout);
+            };
+        } else {
+            if (!o.planner.empty()) {   // review 14 F2/F6: no probes - still the four-level limit and the outcome line, before READY
+                strata::program::planner_c::Result r;
+                r.acted = g_shadow.configured;
+                r.why = !no_probe.empty() ? no_probe : !g_shadow.why_off.empty() ? g_shadow.why_off : "no probes";
+                if (cache_hit) { r.derived = true; r.X = xc.X; r.start_ms = xc.start_ms; r.why.clear(); }
+                if (g_shadow.eligible) g_shadow.done = true;
+                planner_report(g_shadow.pack_ok ? &g_shadow.pack : nullptr, r);   // (no link rate: apply_limit gives level 4)
+            }
+            std::fputs(ready_buf, stdout);
+        }
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -12192,6 +13482,237 @@ int main(int argc, char** argv) {
                 chain_rows = chain_st.best_rows;
                 return k;
             });
+        // [claude] q4r1 (route 1, results/planner-20261112/next/q4r1/design.md + review-fable-design.md; probe_restore.hpp): the
+        // start reads leave no decode state behind.  Snapshot here - after the policy setup, after the probe lines are queued,
+        // before the first one runs (the request loop below runs them) - and restore from finalize, after the reads are
+        // derived and before the cache write, the outcome line and READY.  The reads themselves are the same requests as
+        // before, so their times, X and the record are unchanged.
+        // Test knobs only: STRATA_TEST_PROBE_RESTORE=<mask> (default 31 = all; 0 = the engine before q4r1),
+        // STRATA_TEST_PROBE_RESTORE_FAULT=1 (the first planned fill "fails": the INCOMPLETE path),
+        // STRATA_TEST_STATE_HASH=1 (the decode-state hash at READY on any load, free VRAM at READY and at each request start,
+        // and every restored slot read back).
+        namespace PRS = strata::program::probe_restore;
+        static const unsigned q4r1_mask = [] {
+            const char* v = std::getenv("STRATA_TEST_PROBE_RESTORE");
+            return v != nullptr ? (unsigned) std::strtoul(v, nullptr, 0) & (unsigned) PRS::kAll : (unsigned) PRS::kAll;
+        }();
+        static const bool q4r1_fault = [] { const char* v = std::getenv("STRATA_TEST_PROBE_RESTORE_FAULT"); return v != nullptr && v[0] == '1'; }();
+        static const bool q4r1_hash_on = [] { const char* v = std::getenv("STRATA_TEST_STATE_HASH"); return v != nullptr && v[0] == '1'; }();
+        auto decode_state_hash = [&]() -> uint64_t {   // residency, routing counts, draft policy, PLE row cache, rounds
+            uint64_t h = PRS::fnv1a_vec(PRS::kFnvBasis, host_res);
+            h = PRS::fnv1a_vec(h, drive.d.usage);
+            const uint64_t ph = policy.state_hash(), lh = ple_table.row_cache_hash();
+            h = PRS::fnv1a(h, &ph, sizeof ph);
+            h = PRS::fnv1a(h, &lh, sizeof lh);
+            return PRS::fnv1a(h, &rounds, sizeof rounds);
+        };
+        auto vram_free_mib = []() -> long long {
+            size_t f = 0, t = 0;
+            return cudaMemGetInfo(&f, &t) == cudaSuccess ? (long long) (f >> 20) : -1LL;
+        };
+        // entries of host_res that differ from the cache's own table (the load's profile fill; the tier never updates it)
+        auto res_vs_load = [&]() -> int64_t {
+            int64_t d = 0;
+            for (size_t i = 0; i < host_res.size(); ++i)
+                if (host_res[i] != xcache.slot_of((int64_t) i / g.n_expert, (int64_t) i % g.n_expert)) ++d;
+            return d;
+        };
+        struct ProbeSnap {
+            bool ple_ok = false;
+            std::vector<int32_t> res;
+            std::vector<float> usage;
+            strata::spec::DraftPolicy policy{1};
+            int64_t rounds = 0, res_vs_load = 0;
+            uint64_t hash = 0;
+            std::vector<uint8_t> ple;
+        } q4r1;
+        // [claude] planner9 (design-planner9.md, fix 2): production captures its verify windows at its first request, before any long
+        // prompt lays out the prompt path's device buffers (a 50-token first request: the 6-, 1-, 4-, 2- and 3-token windows; the
+        // 5-token one at first use).  A miss start's reads used to lay the prompt buffers out first and capture the windows during
+        // their decode (1, 4, 2, 3), so the device allocations ended in another order and 8 MiB apart (116 MiB free during the
+        // requests against production's 108).  The windows are now captured before the first start read, in production's order:
+        // the widest (the prompt's window), 1, the drafter's window S_mtp, then 2 .. S_mtp-1.  STRATA_TEST_PROBE_PRECAPTURE=0: as before.
+        if (probing) {
+            static const bool pre_off = [] { const char* v = std::getenv("STRATA_TEST_PROBE_PRECAPTURE"); return v != nullptr && v[0] == '0'; }();
+            if (!pre_off && stages.empty() && !tp2) {
+                // review-fable-v0p: the drafter's graphs too, in their place between the verifier's (precapture_plan)
+                for (const PRS::Cap& c : PRS::precapture_plan(ver.max_t(), S_mtp)) {
+                    std::string ce;
+                    const bool ok = c.kind == 'V' ? ver.capture_window(c.t, ce)
+                                  : !use_mtp ? true
+                                  : c.kind == 'P' ? mtp.precapture_prefill(c.t, ce)
+                                  : c.kind == 'R' ? mtp.precapture_round(c.t, ce)
+                                  : mtp.precapture_steps(ce);
+                    if (!ok) {
+                        std::fprintf(stderr, "strata planner restore: WARNING: the %c%d graph was not captured before the start reads (%s)\n", c.kind, c.t, ce.c_str());
+                        break;
+                    }
+                }
+            }
+        }
+        if (probing && q4r1_mask != 0) {
+            const char* skip = !stages.empty() || tp2 ? "a layer split / two cards"
+                               : peer.valid() ? "--peer-device"
+                               : remote_opt ? "--remote-expert-opt"
+                               : src.complement_ready() ? "the resident low-RAM mode"
+                               : kvg.on ? "the elastic K/V"
+                               : !o.expert_profile_save.empty() ? "--expert-profile-save"   // its heat learns from the reads
+                               : !xcache.valid() || host_res.empty() ? "no GPU expert cache"
+                               : nullptr;
+            if (skip != nullptr) {
+                const std::string why = skip;
+                g_shadow.restore = [why]() {
+                    std::fprintf(stderr, "strata planner restore: not run (%s): the start reads' decode state stays\n", why.c_str());
+                };
+            } else {
+                q4r1.res = host_res;
+                q4r1.usage = drive.d.usage;
+                q4r1.policy = policy;
+                q4r1.rounds = rounds;
+                q4r1.res_vs_load = res_vs_load();
+                std::string ple_why;
+                if (q4r1_mask & PRS::kPle) q4r1.ple_ok = ple_table.row_cache_save(q4r1.ple, &ple_why);
+                q4r1.hash = decode_state_hash();
+                g_shadow.restore = [&]() {
+                    const auto t0 = Clock::now();
+                    adapt_quiesce();     // nothing on the device, the tier's swaps landed, no asynchronous round in flight
+                    late_apply(true);    // and no late refill part outstanding (STRATA_REFILL_OVERLAP)
+                    std::string err, notes;
+                    size_t refilled = 0, emptied = 0, lost_n = 0, checked = 0;
+                    double bytes = 0;
+                    int64_t diff_after = -1, dres_bad = -1, slot_bad = 0;
+                    bool fallback = false;
+                    const auto& lay = strata::kernels::cpu::expert_layout();
+                    // one fill, refill_issue's call sequence (the blocking / parts variants, then note_async_read: #1237, the
+                    // stable blob may be a recycled staging buffer until the copy has read it)
+                    static const bool rparts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
+                    auto fill_one = [&](int32_t slot, int32_t idx, std::string& fe) -> bool {
+                        const int64_t l = idx / g.n_expert, e = idx % g.n_expert;
+                        strata::core::BlobPart parts[3];
+                        const int np = rparts && !refill_blocking() ? srcp->blob_parts(l, e, parts) : 0;
+                        if (np > 0) return xcache.fill_slot_queued_parts(slot, parts, np, fe);
+                        const uint8_t* b = srcp->blob_stable(l, e);
+                        const int64_t nb = (int64_t) lay.blob_bytes(l);
+                        if (b == nullptr) { fe = "no source blob"; return false; }
+                        if (!(refill_blocking() ? xcache.fill_slot_blocking(slot, b, fe, nb) : xcache.fill_slot_queued(slot, b, fe, nb))) return false;
+                        if (!refill_blocking()) srcp->note_async_read(b, nullptr);
+                        bytes += (double) nb;
+                        return true;
+                    };
+                    // the slot's bytes against the arena's (verify_slot reads the slot back)
+                    auto slot_ok = [&](int32_t slot, int32_t idx) -> bool {
+                        const int64_t l = idx / g.n_expert, e = idx % g.n_expert;
+                        const uint8_t* b = srcp->blob_stable(l, e);
+                        std::string ve;
+                        ++checked;
+                        return b != nullptr && xcache.verify_slot(slot, b, ve, (int64_t) lay.blob_bytes(l));
+                    };
+                    bool busy = !late.empty() || !pending.empty();
+                    for (const PfPart& p : pf_parts) busy = busy || !p.lent.empty();
+                    if ((q4r1_mask & PRS::kResidency) && busy) {
+                        err = "residency not restored: a swap, a late refill or a loan is still out after the quiesce";
+                    } else if (q4r1_mask & PRS::kResidency) {
+                        std::vector<PRS::Fill> fills;
+                        std::string why;
+                        if (!PRS::plan_fills(q4r1.res, host_res, xcache.slots(), fills, why)) {
+                            err = "residency not restored: " + why;
+                        } else {
+                            std::vector<int32_t> lost;
+                            for (size_t k = 0; k < fills.size(); ++k) {
+                                const PRS::Fill& f = fills[k];
+                                if (f.idx < 0) { ++emptied; continue; }
+                                std::string fe;
+                                if ((q4r1_fault && k == 0) || !fill_one(f.slot, f.idx, fe)) {
+                                    lost.push_back(f.idx);
+                                    if (err.empty()) err = q4r1_fault && k == 0 ? "STRATA_TEST_PROBE_RESTORE_FAULT" : fe;
+                                    continue;
+                                }
+                                ++refilled;
+                            }
+                            std::string se;
+                            if (!xcache.sync_queued(se)) {   // which copy failed is unknown: every filled slot is given up
+                                if (err.empty()) err = se;
+                                for (const PRS::Fill& f : fills) if (f.idx >= 0) lost.push_back(f.idx);
+                            }
+                            std::copy(q4r1.res.begin(), q4r1.res.end(), host_res.begin());   // in place: drive.d.host_res stays valid
+                            for (const int32_t i : lost) host_res[(size_t) i] = strata::core::kNotResident;   // a CPU miss, never a wrong slot
+                            std::sort(lost.begin(), lost.end());
+                            lost_n = (size_t) (std::unique(lost.begin(), lost.end()) - lost.begin());
+                            // read back: slot 0's owner and every 64th refilled slot (STRATA_TEST_STATE_HASH: every resident slot)
+                            std::vector<int32_t> own;
+                            std::string ow;
+                            PRS::owners(host_res, xcache.slots(), own, ow);
+                            if (q4r1_hash_on) {
+                                for (int64_t s = 0; s < xcache.slots(); ++s)
+                                    if (own[(size_t) s] >= 0 && !slot_ok((int32_t) s, own[(size_t) s])) ++slot_bad;
+                            } else {
+                                if (!own.empty() && own[0] >= 0 && !slot_ok(0, own[0])) ++slot_bad;
+                                size_t n = 0;
+                                for (const PRS::Fill& f : fills)
+                                    if (f.idx >= 0 && host_res[(size_t) f.idx] == f.slot && (n++ % 64) == 0 && !slot_ok(f.slot, f.idx)) ++slot_bad;
+                            }
+                            if (slot_bad > 0) {   // review-fable-design condition 4: every slot from the cache's own table, then INCOMPLETE
+                                fallback = true;
+                                if (err.empty()) err = std::to_string(slot_bad) + " slot(s) read back wrong: every slot refilled from the load fill";
+                                for (size_t i = 0; i < host_res.size(); ++i) {
+                                    const int32_t s = xcache.slot_of((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+                                    host_res[i] = strata::core::kNotResident;
+                                    std::string fe;
+                                    if (s >= 0 && fill_one(s, (int32_t) i, fe)) host_res[i] = s;
+                                }
+                                std::string fe2;
+                                if (!xcache.sync_queued(fe2)) std::fill(host_res.begin(), host_res.end(), strata::core::kNotResident);
+                            }
+                            const cudaError_t ue = res_upload();
+                            if (ue == cudaSuccess) {
+                                drive.d.res_dirty = false;
+                                drive.d.res_dirty_idx.clear();
+                                if (d_res != nullptr) {   // the device's table against the host's
+                                    std::vector<int32_t> back(host_res.size(), 0);
+                                    dres_bad = res_check(d_res, host_res, back, g.n_expert, -1);
+                                }
+                            } else if (err.empty()) {
+                                err = std::string("residency upload: ") + cudaGetErrorString(ue);
+                            }
+                            diff_after = res_vs_load();
+                        }
+                    }
+                    if ((q4r1_mask & PRS::kUsage) && drive.d.usage.size() == q4r1.usage.size())
+                        std::copy(q4r1.usage.begin(), q4r1.usage.end(), drive.d.usage.begin());
+                    if (q4r1_mask & PRS::kPolicy) policy = q4r1.policy;
+                    if (q4r1_mask & PRS::kCounters) { rounds = q4r1.rounds; adapt_nswaps = 0; }
+                    bool ple_done = false;
+                    if ((q4r1_mask & PRS::kPle) && q4r1.ple_ok) {
+                        std::string le;
+                        ple_done = ple_table.row_cache_load(q4r1.ple, &le);
+                        if (!ple_done && err.empty()) err = "the PLE row cache was not restored (" + le + ")";
+                    } else if ((q4r1_mask & PRS::kPle) && !ple_why.empty()) {
+                        notes = " | PLE row cache: " + ple_why;
+                    }
+                    const uint64_t h_now = decode_state_hash();
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    const bool bad = !err.empty() || lost_n > 0 || slot_bad > 0 || dres_bad > 0 ||
+                                     (diff_after >= 0 && diff_after > q4r1.res_vs_load) || (q4r1_mask == PRS::kAll && h_now != q4r1.hash && !fallback);
+                    std::fprintf(stderr, "strata planner restore: %s | slots refilled %zu of %lld (%.2f GiB), emptied %zu, lost %zu, "
+                                         "read back %zu bad %lld%s, device table bad %lld, table vs load fill %lld -> %lld | "
+                                         "routing counts %s, draft policy %s, PLE row cache %s | mask %u, %.1f ms | state %s -> %s%s%s%s\n",
+                                 bad ? "WARNING: restore INCOMPLETE" : "decode state at READY = before the start reads",
+                                 refilled, (long long) xcache.slots(), bytes / 1073741824.0, emptied, lost_n,
+                                 checked, (long long) slot_bad, fallback ? " (refilled from the load fill)" : "", (long long) dres_bad,
+                                 (long long) q4r1.res_vs_load, (long long) diff_after,
+                                 (q4r1_mask & PRS::kUsage) ? "reset" : "kept", (q4r1_mask & PRS::kPolicy) ? "reset" : "kept",
+                                 ple_done ? "reset" : (q4r1_mask & PRS::kPle) ? "not used" : "kept", q4r1_mask, ms,
+                                 PRS::hex16(q4r1.hash).c_str(), PRS::hex16(h_now).c_str(), notes.c_str(), err.empty() ? "" : " | ", err.c_str());
+                    if (q4r1_hash_on)
+                        std::fprintf(stderr, "strata state: %s at READY, %lld MiB VRAM free\n", PRS::hex16(h_now).c_str(), vram_free_mib());
+                    std::vector<int32_t>().swap(q4r1.res);   // the tables and ~100 MB of PLE image: not needed after READY
+                    std::vector<float>().swap(q4r1.usage);
+                    std::vector<uint8_t>().swap(q4r1.ple);
+                };
+            }
+        }
+        if (q4r1_hash_on && !probing)
+            std::fprintf(stderr, "strata state: %s at READY, %lld MiB VRAM free\n", PRS::hex16(decode_state_hash()).c_str(), vram_free_mib());
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
@@ -12329,6 +13850,7 @@ int main(int argc, char** argv) {
             bool draft_ready = false;
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
+            strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
             Clock::time_point t0;
             // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
             // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
@@ -12476,6 +13998,8 @@ int main(int argc, char** argv) {
         // conversation an idle slot holds reads on from there.  Every stage, the same calls.
         // `at`: one of the slot's checkpoints - only the K/V up to it is copied and its state restored instead
         auto copy_from_slot = [&](int b, const ConvCheckpoint* at, std::string& e) -> bool {
+            // the main session's K/V is replaced by the slot's: K/V retained from a restore described the old one
+            conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
             if (slot_copy_direct && at == nullptr) {
@@ -12612,7 +14136,7 @@ int main(int argc, char** argv) {
                 const BSlot& sl = bs[(size_t) b];
                 const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
                 keep[b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
-                          sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
+                          sl.produced + 2 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + 3 <= o.max_context ? 2 : 1;
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
@@ -12649,8 +14173,10 @@ int main(int argc, char** argv) {
                     sl.ids.push_back(tok[first[t] + j]);
                     std::printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
+                    strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                    : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
@@ -12831,8 +14357,10 @@ int main(int argc, char** argv) {
                     ++sl.produced;
                     ++bt_rows;
                     ++pipe_rows;
+                    strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                    : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     sl.ids.push_back(sl.x);
                     if (fin != nullptr) {
@@ -13044,6 +14572,7 @@ int main(int argc, char** argv) {
                 if (cudaMemGetInfo(&vf_b, &vt_b) == cudaSuccess) {
                     const int64_t vf = (int64_t) (vf_b >> 20);
                     g_req_vram_free_mib.store(vf);
+                    if (q4r1_hash_on) std::fprintf(stderr, "strata state: request start, %lld MiB VRAM free\n", (long long) vf);   // [claude] q4r1 test knob
                     static int64_t low_said_at = INT64_MAX;
                     if (vf < kVramSafeMib && vf + 128 <= low_said_at) {
                         low_said_at = vf;
@@ -13319,6 +14848,10 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            // hold=N:ID (the server's thinking budget, GEN only): end the request after N emitted tokens unless token ID
+            // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
+            // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
+            long long req_hold_n = -1, req_hold_id = -1;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -13346,6 +14879,15 @@ int main(int argc, char** argv) {
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "hold") {
+                        char* he = nullptr;
+                        const long long hn = std::strtoll(tok.c_str() + eq + 1, &he, 10);
+                        if (he != nullptr && *he == ':' && hn > 0) {
+                            char* ie = nullptr;
+                            const long long hid = std::strtoll(he + 1, &ie, 10);
+                            if (ie != he + 1 && *ie == '\0' && hid >= 0) { req_hold_n = hn; req_hold_id = hid; }
+                        }
+                    }
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -13379,6 +14921,9 @@ int main(int argc, char** argv) {
                 // (every GEN/GENI starts from the start-up values)
                 std::string said;
                 strata::core::reqsw::apply_request(req_env, said);
+                apply_plan_switches(o.calibration_plans || g_shadow.own_line, o.prefill_chunk, o.batch > 0, !stages.empty());   // [claude] planner: this request's forced plan (none: today's rules); rev 5 apply: the engine's own start reads (and only they: review 14 F4) may force the pack's limit
+                g_shadow.probe = g_shadow.on && !g_shadow.done && strata::core::reqsw::get_i64(strata::core::reqsw::PLAN_PROBE) > 0 &&
+                                 (!g_shadow.apply || g_shadow.own_line);   // [claude] rev 5 shadow; --planner: only its own lines count (review 14 F4)
                 if (!said.empty()) std::fprintf(stderr, "strata serve: %s\n", said.c_str());
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
@@ -13926,7 +15471,7 @@ int main(int argc, char** argv) {
                 if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv));
+                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
@@ -14051,11 +15596,53 @@ int main(int argc, char** argv) {
             // host copies and slots are always current (every writer writes both), so they need nothing
             if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
+            // P1: whichever way this request ends (an error, a cancel, no token, a disconnect), its held checkpoint copies run
+            struct CkptReleaseGuard { ~CkptReleaseGuard() { strata::core::conversation_checkpoint_release_held(); } } ckpt_release_guard;
             req_times = ReqTimes{};
             tp_clean_cells = -1;
             if (use_mtp) mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
+#if defined(STRATA_HAVE_DFLASH2)
+            // [claude] df2q4: the drafter's ring keeps the rows of the prefix this request reuses that it built from the same tokens; the
+            // prompt's rows from read_from on (the last 2047 of them at most: the window) go in as they are read
+            if (use_df2) {
+                const int64_t fl = df2.begin_request(cur.data(), n, read_from);
+                if (fl > 0)
+                    std::fprintf(stderr, "strata serve: DFlash2: the drafter's ring holds this session's rows from %lld on (the reused prefix "
+                                         "ends at %lld); its window starts there until the conversation moves past it\n",
+                                 (long long) fl, (long long) read_from);
+                const int64_t tap_first = std::max<int64_t>(read_from, n - 2047);
+                if (tp_on) {   // [claude] df2q4 TP: each stage taps its own layers (a DP chunk: all of them); df2_col puts each row together
+                    df2_col.begin(tap_first);
+                    for (int k = 0; k < 2; ++k) {
+                        strata::prefill::Prefill* pk = k == 0 ? &sp : &stages[0]->sp;
+                        pk->set_taps(df2.tap_layers(), tap_first, 2048, o.draft_tap_block);
+                        pk->on_taps = [&, pk](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                            return df2_col.add(taps, pk->tap_mask(), rows, pos0, [&](const float* t, int64_t m, int64_t p, std::string& fe) -> bool {
+                                if (!df2.context(t, m, p, fe)) return false;
+                                df2.note_rows(cur.data() + p, m, p);
+                                return true;
+                            }, e);
+                        };
+                    }
+                } else {
+                    sp.set_taps(df2.tap_layers(), tap_first, 2048, o.draft_tap_block);
+                    sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                        if (!df2.context(taps, rows, pos0, e)) return false;
+                        df2.note_rows(cur.data() + pos0, rows, pos0);
+                        return true;
+                    };
+                }
+            } else if (sp.on_taps) {   // the drafter stopped (it refused a round): the prompt paths tap no more
+                sp.on_taps = nullptr;
+                sp.set_taps({}, 0, 0);
+                if (tp_on) {
+                    stages[0]->sp.on_taps = nullptr;
+                    stages[0]->sp.set_taps({}, 0, 0);
+                }
+            }
+#endif
             pp_total = n;
             pp_from = read_from;
             pp_reached = read_from;
@@ -14260,6 +15847,12 @@ int main(int argc, char** argv) {
                     if (logpos != nullptr && !dv.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
                     if (!dv.commit(T, e) || (use_mtp && !mtp.prefill(dv.final_R_all(), nxt.data(), T, q, e))) return false;
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (use_df2 && q + T > n - 2047) {   // [claude] df2q4: the window's taps into the drafter's ring (the last 2047 prompt rows)
+                        if (!df2.context(df2v.tap_dev(), T, q, e)) return false;
+                        df2.note_rows(win.data(), T, q);
+                    }
+#endif
                     q += T;
                     pp_reached = q;   // #471
                     pp_exact = true;
@@ -14329,6 +15922,16 @@ int main(int argc, char** argv) {
             bool dp_read_req = false;   // [claude] this request's prompt was read by the DP path (STRATA_REFILL_HEAD_DP)
             bool tpp_read_req = false;  // [claude] this request's prompt was read by the TP prompt path (STRATA_REFILL_HEAD_TP_KEEP)
             int64_t req_prompt_n = 0;   // [claude] this request's prompt tokens (STRATA_REFILL_HEAD_MIN)
+            // [claude] planner step 1: the refill heads this request's parts took (per participant: lent rows, head rows),
+            // and the time the head joins waited before the first token - printed once with the request's plan line
+            struct PlanHeads { int n = 0; int dev[8] = {}; size_t rows[8] = {}; size_t head[8] = {}; bool paced[8] = {};
+                               int64_t late_cap[8] = {}; double join_ms = 0; size_t joined = 0; bool sync = false; };
+            PlanHeads plan_heads;
+            auto plan_heads_note = [&](int dev, size_t rows, size_t head, bool paced, int64_t late_cap) {
+                if (plan_heads.n >= 8) return;
+                plan_heads.dev[plan_heads.n] = dev; plan_heads.rows[plan_heads.n] = rows; plan_heads.head[plan_heads.n] = head;
+                plan_heads.paced[plan_heads.n] = paced; plan_heads.late_cap[plan_heads.n] = late_cap; ++plan_heads.n;
+            };
             auto late_stream_of = [&](const PfPart& p) -> cudaStream_t {
                 if (p.dev < 0) return adapt_stream;
                 for (auto& st : stages)
@@ -14408,31 +16011,15 @@ int main(int argc, char** argv) {
                 // windows lose more without it)
                 static const int64_t late_head2 = [] { const char* v = std::getenv("STRATA_REFILL_HEAD2"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) -1; }();
                 static const int64_t late_head2_min = [] { const char* v = std::getenv("STRATA_REFILL_HEAD2_MIN"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) INT64_MAX; }();
-                int64_t head_want = late_head2 >= 0 && req_prompt_n >= late_head2_min ? late_head2 : late_head;
-                // [claude] 2026-11-11 STRATA_REFILL_HEAD_BIG=<n slots> (with STRATA_REFILL_HEAD_BIG_CHUNK=<tokens>, default 32768):
-                // a part whose loan was laid out for a chunk above that (STRATA_PREFILL_AUTO_MAX past 32768: a 66-80K DP prompt in
-                // two 40K chunks instead of four) is bigger than the others; at least n of its rows join before the first token,
-                // so the first windows do not pay for the larger loan (Q4 2-GPU 72-80K: ms/window +3.4%, hit -1.7 pt without it)
-                static const int64_t late_head_big = [] { const char* v = std::getenv("STRATA_REFILL_HEAD_BIG"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0; }();
-                static const int64_t late_head_big_chunk = [] { const char* v = std::getenv("STRATA_REFILL_HEAD_BIG_CHUNK"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 32768; }();
-                if (late_head_big > 0 && p.lent_chunk > late_head_big_chunk) head_want = std::max(head_want, late_head_big);
-                // [claude] STRATA_REFILL_HEAD_TP_KEEP=<n slots> (P16K): after a prompt the TP prompt path read (both cards
-                // busy to its last layer, so neither card's loan went back during it), every lent row of a part but its
-                // n coldest joins before the first token; a part of at most n rows keeps the late refill as before.
-                // Only after TP reads: a DP read's first card refilled beside the second's last chunk, and its TTFT keeps.
-                static const int64_t late_head_tp_keep = [] { const char* v = std::getenv("STRATA_REFILL_HEAD_TP_KEEP"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) -1; }();
-                size_t head_n = paced && (!late_head_dp || dp_read_req) && req_prompt_n >= late_head_min
-                                    ? std::min(rows.size(), (size_t) head_want) : 0;
-                // STRATA_REFILL_HEAD_TP_MIN=<tokens> (default 0): only after a prompt of at least that many tokens (an 8K
-                // TP read's loan is refilled beside the first windows at no measured decode cost; a head there costs TTFT)
-                static const int64_t late_head_tp_min = [] { const char* v = std::getenv("STRATA_REFILL_HEAD_TP_MIN"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0; }();
-                if (paced && tpp_read_req && late_head_tp_keep >= 0 && req_prompt_n >= late_head_tp_min &&
-                    rows.size() > (size_t) late_head_tp_keep)
-                    head_n = std::max(head_n, rows.size() - (size_t) late_head_tp_keep);
-                // [claude] 2026-11-11 (review 2, R2-L2): the big head applies on its own, not only past STRATA_REFILL_HEAD_MIN
-                // (IQ3's 131072 would have turned it off at 66-80K, where the bigger loan is)
-                if (paced && late_head_big > 0 && p.lent_chunk > late_head_big_chunk)
-                    head_n = std::max(head_n, std::min(rows.size(), (size_t) late_head_big));
+                // [claude] planner step 1: the head rule moved verbatim to segment_plan::head_rows (the same thresholds,
+                // parsed once in legacy_thresholds(); the statics above stay as the readable record of what each means)
+                (void) late_head; (void) late_head_dp; (void) late_head_min; (void) late_head2; (void) late_head2_min;
+                // [claude] per-context refill parity: the cap lend() set for a part B-fresh moved to TP (after a TP read only)
+                const int64_t late_cap = tpp_read_req ? p.late_cap : -1;
+                p.late_cap = -1;
+                const size_t head_n = strata::program::segment_plan::head_rows(legacy_thresholds(), rows.size(), p.lent_chunk,
+                                                                               req_prompt_n, paced, dp_read_req, tpp_read_req, late_cap);
+                plan_heads_note(p.dev, rows.size(), head_n, paced, late_cap);
                 for (size_t t0 = 0, t = 0, step = head_n > 0 ? head_n : per; t0 < rows.size(); t0 += step, ++t, step = per) {
                     const bool is_head = head_n > 0 && t0 == 0;
                     LateTranche lt;
@@ -14495,6 +16082,7 @@ int main(int argc, char** argv) {
             static const bool late_join_now_env = [] { const char* v = std::getenv("STRATA_REFILL_JOIN_NOW"); return v != nullptr && std::atoi(v) != 0; }();
             auto late_join_now = [&]() {
                 size_t joined = 0, rows_joined = 0;
+                const auto t_join = Clock::now();   // [claude] planner step 1: the head joins' wait, for the plan line
                 std::vector<LateTranche> keep;
                 for (LateTranche& t : late) {
                     bool join = t.head && !t.bad;
@@ -14512,6 +16100,8 @@ int main(int argc, char** argv) {
                     ++joined;
                 }
                 late.swap(keep);
+                plan_heads.join_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_join).count();
+                plan_heads.joined += rows_joined;
                 if (joined == 0) return;
                 if (late_tr) {
                     std::fprintf(stderr, "strata trace: join now %zu parts %zu rows before the first token, %zu parts left\n",
@@ -14553,6 +16143,11 @@ int main(int argc, char** argv) {
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
                 }
                 if (n_parts > 0) res_upload();
+                if (n_parts > 0) {   // [claude] planner step 1: a refill before the first token, for the plan line
+                    plan_heads.join_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count();
+                    plan_heads.joined += (size_t) n_lent;
+                    plan_heads.sync = true;
+                }
                 if (trace && n_parts > 0) {
                     std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
                                  (long long) n_lent, (long long) n_parts,
@@ -14566,45 +16161,103 @@ int main(int argc, char** argv) {
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             bool lend_no_tp = false;   // [claude] review M1: lend lays this segment out for the usual read, not TP's
+            // [claude] planner step 1: the part's SegmentPlan - lend() fills the lend side, read_part() the read side,
+            // the part loop logs it once (and what the prompt kernels really did, Prefill::run_facts)
+            strata::program::segment_plan::PartFacts seg_facts;
+            strata::program::segment_plan::SegmentPlan seg_cur;
+            bool seg_cur_set = false;
+            strata::program::segment_plan::Path seg_ran = strata::program::segment_plan::Path::Single;   // what really ran
             auto lend = [&](int64_t a0, int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 late_apply(true);   // a refill still joining: its slots are in the tables before any is lent again
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
-                // prompt needs, so a large chunk costs a short prompt nothing
-                int64_t want_full = planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk);
-                bool tp_read = false;   // [claude] TP prefill: this segment's loan carves the exchange buffers
-                if (dp_on) {   // [claude] DP: a long segment lends the DP plan's step; the layer pipeline keeps its chunk
-                    // the part DP reads: read_part takes the head to the next K/V block boundary on the pipeline first
-                    // (a segment after the root checkpoint starts inside a block: an 8,448-token prompt left DP 8,191
-                    // tokens, a 4,096 step under kDpMinLast, and the pipeline read it in the lent 4,224-token chunks)
-                    const int64_t dp_n = tokens - dp_head(a0);
+                // prompt needs, so a large chunk costs a short prompt nothing.  [claude] planner step 1: the choice is
+                // segment_plan::lend_side (the rules moved verbatim: planned_chunk; on the DP link TP's chunk, DP's step
+                // or the pipeline's chunk; #340 split_small; --prefill-head-alias; `exact` for a planned segment read on)
+                {
+                    namespace spn = strata::program::segment_plan;
+                    spn::PartFacts& f = seg_facts;
+                    f = spn::PartFacts{};
+                    f.a0 = a0; f.b0 = a0 + tokens; f.cap = o.prefill_chunk; f.host_plan_chunk = pf_plan_chunk;
+                    f.stream_all_min = strata::prefill::Prefill::stream_all_min_tokens();
+                    f.idx_block = strata::kernels::qsa_real_shapes().idx_block;
+                    f.dp_on = dp_on; f.layer_split = !stages.empty();
                     // [claude] STRATA_TP_PREFILL_OWNROWS: a prompt with picture rows is not read by run_tp (it declines them),
                     // and the usual path cannot use a TP layout that holds only its own rows: that loan is laid out as DP's
-                    const bool tpp_pictures = strata::prefill::Prefill::tp_ownrows_env() && sp.embd_rows != nullptr;
-                    if (tpp_takes(dp_n) && !tpp_pictures && !lend_no_tp) { want_full = std::min(o.prefill_chunk, tpp_chunk_for(dp_n, o.prefill_chunk)); tp_read = true; }   // [claude] TP prefill
-                    else if (dp_takes(dp_n, o.prefill_chunk)) want_full = std::min(o.prefill_chunk, dp_step_for(dp_n, o.prefill_chunk));
-                    else want_full = std::min(want_full, pipe_chunk_for(tokens));
+                    f.tpp_pictures = strata::prefill::Prefill::tp_ownrows_env() && sp.embd_rows != nullptr;
+                    f.lend_no_tp = lend_no_tp; f.head_alias = o.prefill_head_alias;
+                    f.split_small = split_small; f.split_small_max = split_small_max; f.exact = exact;
+                    f.req_prompt_n = g_plan_forced ? 0 : req_prompt_n;   // [claude] B-fresh (segment_plan::tp_hi_for; a forced plan keeps its exact TP_MAX)
+                    seg_cur = spn::SegmentPlan{};
+                    spn::lend_side(seg_cur, f, legacy_thresholds());
+                    seg_cur_set = true;
                 }
-                // #340: a short enough request reads in the stages' own S-token chunks (nothing lent)
-                const int64_t want_seg = o.prefill_head_alias ? o.prefill_chunk
-                                       : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small)
-                                                                                     : want_full;
-                // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
-                const int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                const bool tp_read = seg_cur.tp_read;   // [claude] TP prefill: this segment's loan carves the exchange buffers
+                const int64_t want = seg_cur.want;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
                 }
                 bool any = false;
+                // [claude] 2026-11-28 per-context refill parity (results/pcr-20261128, review-fable-design.md): for a TP part that
+                // only the B-fresh limit gives to TP (segment_plan::pcr_moved), each card's DP loan - the slots lend() would take
+                // for DP's step, the same #2090 halving, laid out for the DP read (q4keep e393bb1e0) - is counted below from the
+                // card's own table; the TP read then keeps late at most (DP's late rows on that card) / (the loan's cards).
+                std::vector<int64_t> dp_need(pf_parts.size(), -1), dp_chunk(pf_parts.size(), 0);
+                int64_t pcr_cards = 0;
+                {
+                    namespace spn = strata::program::segment_plan;
+                    const int64_t dp_n = seg_facts.b0 - seg_facts.a0 - spn::dp_head(seg_facts.a0, seg_facts.idx_block);
+                    if (tp_read && !o.prefill_head_alias && dp_on &&
+                        spn::pcr_moved(dp_n, spn::bfresh_req(seg_facts), seg_facts.cap, legacy_thresholds()) &&
+                        spn::dp_takes(dp_n, o.prefill_chunk, legacy_thresholds())) {
+                        const int64_t dp_want = std::min(o.prefill_chunk, spn::dp_step_for(dp_n, o.prefill_chunk));
+                        if (strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(false);   // DP's layout (set again just below)
+                        for (size_t k = 0; k < pf_parts.size(); ++k) {
+                            const PfPart& p = pf_parts[k];
+                            if (p.first < 0) continue;
+                            ++pcr_cards;
+                            const strata::core::OnDevice on(p.dev);
+                            int64_t w = dp_want, need = part_slots(p, w);
+                            while ((need <= 0 || need + 128 > p.cache->slots()) && w > 256) {
+                                w = std::max<int64_t>(256, w / 2 / 256 * 256);
+                                need = part_slots(p, w);
+                            }
+                            if (need > 0 && need + 128 <= p.cache->slots()) { dp_need[k] = need; dp_chunk[k] = w; }
+                        }
+                    }
+                }
                 if (strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(tp_read);
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
+                    {   // [claude] per-context refill parity: this card's DP loan rows - its table's resident pairs in DP's lent slots,
+                        // and pairs already lent there (a loan still out) - and its share of the late rows DP's head rule leaves
+                        const size_t k = (size_t) (&p - pf_parts.data());
+                        p.late_cap = -1;
+                        if (dp_need[k] > 0) {
+                            const int32_t first_dp = (int32_t) (p.cache->slots() - dp_need[k]);
+                            const std::vector<int32_t>& tb = tbl_of(p);
+                            size_t rows_dp = 0;
+                            for (int64_t l = p.lb; l < p.le; ++l)
+                                for (int64_t ex = 0; ex < g.n_expert; ++ex)
+                                    rows_dp += tb[(size_t) (l * g.n_expert + ex)] >= first_dp;
+                            for (const auto& [i, slot] : p.lent) rows_dp += slot >= first_dp;
+                            p.late_cap = strata::program::segment_plan::pcr_late_cap(legacy_thresholds(), rows_dp, dp_chunk[k], req_prompt_n, pcr_cards);
+                        }
+                    }
                     // [claude] TP prefill: a loan laid out for the other kind of read is laid out again
                     const bool tp_mismatch = strata::prefill::Prefill::tp_prefill_env() && p.sp->tp_layout_now() != tp_read;
+                    // [claude] planner step 1b: a layout laid out for another staged threshold (a forced plan now or then)
+                    // is laid out again: its buffers hold MMQ's rows for that threshold only (review 1 M1)
+                    // [claude] mainmerge-20261201: with the one-card planner applying (--planner, rev 5) any other limit is laid out again, as on
+                    // the 1-GPU line (review 14 F1); g_shadow.apply is false on every two-card launch
+                    const bool smin_mismatch = (p.sp->layout_stream_min_forced() || g_shadow.apply ||
+                                                strata::prefill::Prefill::stream_all_min_tokens() != strata::prefill::Prefill::legacy_stream_min_tokens()) &&
+                                               p.sp->layout_stream_min() != strata::prefill::Prefill::stream_all_min_tokens();
                     if (!p.lent.empty()) {
-                        if (want <= p.lent_chunk && !tp_mismatch) continue;            // its current loan already covers this
+                        if (want <= p.lent_chunk && !tp_mismatch && !smin_mismatch) continue;   // its current loan already covers this
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -14633,13 +16286,15 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: its "
                                          "buffers do not fit the slots that can be lent (#2090)\n", (long long) want,
                                          (long long) want_p);
+                        if (want_p != want && g_plan_forced)   // [claude] review 4 A2.2: the tool discards this arm (only when halved)
+                            std::fprintf(stderr, "strata plan: forced plan INVALID: a chunk was halved (#2090) under it\n");
                         if (need_p > p.cache->slots() - p.first)   // the case that ended the engine before (#2090)
                             std::fprintf(stderr, "strata serve: the loan for a chunk of %lld tokens (%lld slots) is larger than the "
                                          "auto chunk's (%lld slots): starting it earlier (#2090)\n", (long long) want_p,
                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
                         first = (int32_t) (p.cache->slots() - need_p);
                     }
-                    if (want_p != p.sp->chunk() || first != p.first_now || tp_mismatch) {
+                    if (want_p != p.sp->chunk() || first != p.first_now || tp_mismatch || smin_mismatch) {
                         if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
                         p.first_now = first;
                     }
@@ -14654,6 +16309,15 @@ int main(int argc, char** argv) {
                             }
                         }
                     p.lent_chunk = want_p;
+                }
+                {   // [claude] planner step 1: the loan each participant really took (facts for the plan log)
+                    seg_cur.cards = 0;
+                    for (const PfPart& p : pf_parts) {
+                        if (p.first < 0 || seg_cur.cards >= strata::program::segment_plan::SegmentPlan::kMaxCards) continue;
+                        seg_cur.lent_chunk[seg_cur.cards] = p.lent_chunk;
+                        seg_cur.lent_rows[seg_cur.cards] = (int64_t) p.lent.size();
+                        ++seg_cur.cards;
+                    }
                 }
                 for (const PfPart& p : pf_parts)
                     if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);
@@ -14737,8 +16401,11 @@ int main(int argc, char** argv) {
                     }
                     std::fprintf(stderr, "strata serve: the TP loan is laid out again for the usual prompt path\n");
                     lend_no_tp = true;
+                    const strata::program::segment_plan::SegmentPlan chosen = seg_cur;   // [claude] review 3 B2.2: the relend
                     const bool ok = lend(a0, b0 - a0, e2, planned ? plan.chunk : 0);   // a plan keeps its chunk
                     lend_no_tp = false;
+                    seg_cur.path = chosen.path; seg_cur.head = chosen.head; seg_cur.dp_n = chosen.dp_n;   // keeps the lend side
+                    seg_cur.read_chunk = chosen.read_chunk;                                                  // only: the read chose TP
                     return ok;
                 };
                 if (planned && dp_on && !own_rows_back(e)) return false;
@@ -14766,25 +16433,40 @@ int main(int argc, char** argv) {
                 const int64_t C = planned ? std::max<int64_t>(1, sp.chunk() / plan.chunk) * plan.chunk
                                           : std::max<int64_t>(sp.chunk(), 1);
                 const int64_t C_read = planned ? plan.chunk : C;   // what the yield test calls a chunk
-                if (!planned && dp_on && tpp_takes(b0 - a0 - dp_head(a0))) {
+                {   // [claude] planner step 1: the read side of the part's SegmentPlan (segment_plan::read_side: TP, then DP,
+                    // then the pipeline / one stage - the rule read_part applied inline before, moved verbatim)
+                    namespace spn = strata::program::segment_plan;
+                    spn::PartFacts f = seg_cur_set && seg_facts.a0 == a0 && seg_facts.b0 == b0 ? seg_facts : spn::PartFacts{};
+                    f.a0 = a0; f.b0 = b0; f.cap = o.prefill_chunk; f.dp_on = dp_on; f.layer_split = !stages.empty();
+                    f.idx_block = strata::kernels::qsa_real_shapes().idx_block; f.planned = planned;
+                    f.req_prompt_n = g_plan_forced ? 0 : req_prompt_n;   // [claude] B-fresh
+                    if (!(seg_cur_set && seg_facts.a0 == a0 && seg_facts.b0 == b0)) seg_cur = spn::SegmentPlan{};
+                    spn::read_side(seg_cur, f, legacy_thresholds());
+                    seg_facts = f;
+                    seg_cur_set = true;
+                    seg_ran = seg_cur.path;
+                }
+                if (seg_cur.path == strata::program::segment_plan::Path::TP) {
                     // [claude] TP prefill: both GPUs read every layer of the same chunks (Prefill::run_tp); a head to the
                     // next K/V block boundary first (the pipeline, as DP); a prompt it cannot take goes on below
-                    const int64_t head = dp_head(a0);
+                    const int64_t head = seg_cur.head;
                     if (head > 0 && !sp.run(ids.data() + a0, head, a0, e)) return false;
                     std::string te;
-                    const int64_t tn = b0 - a0 - head;
+                    const int64_t tn = seg_cur.dp_n;
                     if (strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
-                                                         std::min(o.prefill_chunk, tpp_chunk_for(tn, o.prefill_chunk)),
-                                                         kDpMinLast, te)) {
+                                                         seg_cur.read_chunk, kDpMinLast, te)) {
                         dp_read_req = true;
                         tpp_read_req = true;
                         return true;
                     }
                     if (te.rfind("prefill TP: ", 0) != 0) { e = te; return false; }   // it ran: the state is not usable
                     std::fprintf(stderr, "strata serve: %s - the usual prompt path reads it\n", te.c_str());
+                    tp_clean_cells = -1;   // [claude] head split (review-fable-gate8 condition 2, option B): a declined TP read takes
+                                           // another path from here; the in-request page credit is not carried across it
                     if (!own_rows_back(e)) return false;   // [claude] review M1
                     if (dp_takes(tn, o.prefill_chunk)) {
                         std::string de;
+                        seg_ran = strata::program::segment_plan::Path::DP;   // (run_tp declined: the plan's fallback)
                         if (strata::prefill::Prefill::run_dp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
                                                              o.prefill_chunk, kDpMinLast, de)) {
                             dp_read_req = true;
@@ -14792,12 +16474,13 @@ int main(int argc, char** argv) {
                         }
                         if (de.rfind("prefill DP: the p", 0) != 0) { e = de; return false; }
                     }
+                    seg_ran = strata::program::segment_plan::Path::Pipe;
                     return sp.run(ids.data() + a0 + head, tn, a0 + head, e);
                 }
-                if (!planned && dp_on && dp_takes(b0 - a0 - dp_head(a0), o.prefill_chunk)) {
+                if (seg_cur.path == strata::program::segment_plan::Path::DP) {
                     // [claude] DP: both GPUs on alternating chunks; a head to the next K/V block boundary first (the
                     // pipeline), and the pipeline for a prompt the plan cannot take
-                    const int64_t head = dp_head(a0);
+                    const int64_t head = seg_cur.head;
                     if (head > 0 && !sp.run(ids.data() + a0, head, a0, e)) return false;
                     std::string de;
                     // STRATA_DP_EARLY_REFILL (default on; 0 = off): the first path's GPU finishes its chunk first (the
@@ -14845,6 +16528,7 @@ int main(int argc, char** argv) {
                     if (early != nullptr && (early->issued || early->lent.empty())) { e = de; return false; }   // its loan is half given back
                     if (de.rfind("prefill DP: the p", 0) != 0) { e = de; return false; }
                     std::fprintf(stderr, "strata serve: %s - the layer pipeline reads it\n", de.c_str());
+                    seg_ran = strata::program::segment_plan::Path::Pipe;
                     return sp.run(ids.data() + a0 + head, b0 - a0 - head, a0 + head, e);
                 }
                 // BYIELD <ys> with the read stopped at q (nothing in flight): the part read waits in slot ys and the
@@ -15325,6 +17009,13 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
+            // #23: the request's share decides the path the windows carry, as the start-up share did (apply_pcie_off).  The
+            // tensor-parallel verifiers are not in this: their drive is a start-up copy, so their share never moves.
+            if (!tp_on && apply_pcie_off(req_pcie_frac) && (int) (req_pcie_frac * 256.0 + 0.5) > 0) {
+                std::fprintf(stderr, "strata serve: this request's pcie_frac %.2f runs with no PCIe share (the windows could "
+                                     "not take the path back)\n", req_pcie_frac);
+                req_pcie_frac = 0.0;
+            }
             drive.d.pcie_num = std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
@@ -15344,6 +17035,7 @@ int main(int argc, char** argv) {
             std::string read_err;
             tr("prompt start", n - 1);
             req_prompt_n = n;
+            plan_heads = PlanHeads{};   // [claude] planner step 1
             tpp_read_req = false;   // [claude] (set by this request's TP read)
             // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
             // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
@@ -15420,6 +17112,9 @@ int main(int argc, char** argv) {
             int64_t merge_at = -1;
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
                 if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2) return -1;   // [claude] df2q4: a DFlash2 round takes at most 8 committed rows (and --batch has no DFlash2)
+#endif
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
                 if (std::getenv("STRATA_LOGPOS") != nullptr) return -1;
@@ -15437,6 +17132,51 @@ int main(int argc, char** argv) {
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
+                // [claude] head split (results/planner-20261112/phase3/followup, review-fable-round4.md section 3): a batched
+                // part that runs TP or DP from a0 = at first reads the head up to the next K/V block boundary (1-3 tokens;
+                // run_tp / run_dp start on a boundary).  read_part read it with sp.run - the layer pipeline over both cards,
+                // about 85 ms a stage whatever the head, 150-180 ms in all (IQ3 / Q4 cache-on maps).  Here the head goes
+                // through the windows on the TP pair instead (the short-read path, about 20 ms), the state goes back to the
+                // stages, and the pages below at + h stay marked clean (tp_clean_cells, the H1 credit) across the batched
+                // sub-part, which writes only from at + h on: the hand-over to the pair after it copies only the new pages.
+                // The batched sub-part then starts on the boundary (its head is 0) and takes the same path and chunk (its
+                // TP / DP length is the same).  Not for: windows parts, batch slots, pictures, a planned or resumed
+                // segment, or loans still out (they go back before any windows read).
+                if (tp_on && o.batch == 0 && req_imgs.empty() && !windows_ok(at, to) &&
+                    !(resume_plan.chunk > 0 && at == resume_plan_at) &&
+                    std::none_of(pf_parts.begin(), pf_parts.end(), [](const PfPart& p) { return !p.lent.empty(); })) {
+                    namespace spn = strata::program::segment_plan;
+                    spn::PartFacts hf;
+                    hf.a0 = at; hf.b0 = to; hf.cap = o.prefill_chunk; hf.dp_on = dp_on; hf.layer_split = !stages.empty();
+                    hf.idx_block = strata::kernels::qsa_real_shapes().idx_block;
+                    hf.planned = !stages.empty() && sp.plan_chunk(to - at) > 0;
+                    spn::SegmentPlan hs;
+                    spn::read_side(hs, hf, legacy_thresholds());
+                    const int64_t h = hs.head;
+                    if ((hs.path == spn::Path::TP || hs.path == spn::Path::DP) && h > 0 && at + h < to && windows_ok(at, at + h)) {
+                        if (!tp_to(true, at, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        const auto t_head = Clock::now();
+                        if (!read_windows(at, at + h, err)) {
+                            tp_clean_cells = -1;
+                            if (stop_req.load()) { cancelled = true; break; }   // as a cancelled part: refills below, DONE cancel
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        std::fprintf(stderr, "strata plan: part %lld-%lld windows (head before %s) %.1f ms\n", (long long) at,
+                                     (long long) (at + h), spn::path_name(hs.path),
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t_head).count());
+                        if (!tp_to(false, at + h, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        tp_clean_cells = at + h;     // both sides' host pages below at + h are equal now
+                        tp_keep_clean_once = true;   // the batched sub-part's tp_to(false, at) below is a no-op that keeps it
+                        at += h;
+                    }
+                }
                 const bool win = windows_ok(at, to);
                 const bool late_now = win && late_w > 0 && o.batch == 0;
                 tr("part next", at, to);
@@ -15477,7 +17217,68 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 tr(win ? "part start (windows)" : "part start (batched)", at, to);
+                sp.reset_run_facts();   // [claude] planner step 1: what the prompt kernels do in this part
+                for (auto& st : stages) st->sp.reset_run_facts();
+                if (win) seg_cur_set = false;
+                const auto t_part = Clock::now();
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                {   // [claude] planner step 1: one line per part - the plan (lend and read sides), the loans each card took,
+                    // and what the prompt kernels really did; `ran` differs from `path` only when a read declined (run_tp)
+                    namespace spn = strata::program::segment_plan;
+                    const double part_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_part).count();
+                    if (win) {
+                        std::fprintf(stderr, "strata plan: part %lld-%lld windows (short read <= %lld) %.1f ms\n", (long long) at,
+                                     (long long) read_to, (long long) req_short_read, part_ms);
+                    } else if (seg_cur_set) {
+                        strata::prefill::Prefill::RunFacts rf = sp.run_facts();
+                        int ring1 = -1;
+                        for (auto& st : stages) {
+                            const strata::prefill::Prefill::RunFacts& q = st->sp.run_facts();
+                            rf.chunks += q.chunks; rf.stream_all += q.stream_all; rf.staged += q.staged; rf.walk += q.walk;
+                            rf.helped += q.helped; ring1 = q.ring;
+                        }
+                        char cards[160] = ""; size_t cl = 0;
+                        for (int c = 0; c < seg_cur.cards && cl < sizeof(cards) - 40; ++c)
+                            cl += (size_t) std::snprintf(cards + cl, sizeof(cards) - cl, "%s%lld@%lld", c ? "," : "",
+                                                         (long long) seg_cur.lent_rows[c], (long long) seg_cur.lent_chunk[c]);
+                        std::fprintf(stderr, "strata plan: part %lld-%lld %s (lend %s want %lld head %lld chunk %lld) ran %s | lent %s | "
+                                     "kernels: chunks %d stream_all %d staged %d walk %d helped %d ring %d/%d first %lld | staged< %lld walk<= %lld%s | %.1f ms\n",
+                                     (long long) at, (long long) to, spn::path_name(seg_cur.path), spn::path_name(seg_cur.lend_path),
+                                     (long long) seg_cur.want, (long long) seg_cur.head, (long long) seg_cur.read_chunk,
+                                     spn::path_name(seg_ran), cards[0] ? cards : "-", rf.chunks, rf.stream_all, rf.staged, rf.walk,
+                                     rf.helped, sp.run_facts().ring, ring1, (long long) sp.run_facts().first_chunk,
+                                     (long long) strata::prefill::Prefill::stream_all_min_tokens(), (long long) strata::prefill::Prefill::walk_max_tokens(),
+                                     g_plan_forced ? " forced" : "", part_ms);
+                        // [claude] planner rev 5 SHADOW: a canned start read (PLAN_PROBE).  It counts only if it ran staged, at the pack's
+                        // start length, under the pack's forced limit (review 11 M4); otherwise it is logged as not counted.
+                        if (g_shadow.probe) {
+                            namespace PC = strata::program::planner_c;
+                            const long long part = (long long) (to - at);
+                            const long long lim = (long long) strata::prefill::Prefill::stream_all_min_tokens();
+                            std::string not_why;
+                            if (!(rf.staged > 0 && rf.stream_all == 0)) not_why = "it did not run staged";
+                            else if (std::llabs(part - (long long) (g_shadow.pack.start - 7)) >= 16) not_why = "its part is " + std::to_string(part) + " tokens";
+                            else if (!g_plan_forced || lim != (long long) g_shadow.pack.start_limit) not_why = "its staged limit is " + std::to_string(lim) + ", not the pack's forced " + std::to_string(g_shadow.pack.start_limit);
+                            if (!not_why.empty()) {
+                                std::fprintf(stderr, "strata planner shadow: probe read NOT counted (%s)\n", not_why.c_str());
+                            } else {
+                                g_shadow.reads.push_back(part_ms);
+                                if ((int) g_shadow.reads.size() >= 8 && !g_shadow.self_probe) {   // review 12 C1: exactly 8 counted start reads, then the rule (--planner: finalize)
+                                    const PC::Result r = PC::derive(g_shadow.pack, g_shadow.facts, g_shadow.reads, g_shadow.configured);
+                                    char out[640];
+                                    std::snprintf(out, sizeof out, "bw %.6g | X %lld acted %lld configured %lld | crossings %lld %lld %lld ratio %.4f add %.1f ms start %.1f ms reads %d%s%s | the plan is NOT changed (shadow)\n",
+                                                  g_shadow.facts.bw, (long long) r.X, (long long) r.acted, (long long) g_shadow.configured, (long long) r.crossing[0],
+                                                  (long long) r.crossing[1], (long long) r.crossing[2], r.ratio, r.add_ms, r.start_ms, r.reads_used,
+                                                  r.why.empty() ? "" : " | ", r.why.c_str());
+                                    std::fprintf(stderr, "strata planner shadow: %s", out);
+                                    g_shadow.done = true;
+                                    if (std::FILE* cf = std::fopen(g_shadow.cache_path.c_str(), "a")) { std::fprintf(cf, "%s | %s", g_shadow.key.c_str(), out); std::fclose(cf); }
+                                }
+                            }
+                        }
+                    }
+                    seg_cur_set = false;
+                }
                 if (sp_ok) pp_exact = true;
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
@@ -15589,6 +17390,21 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
             tr("prompt done (slots refilled)");
+            if (plan_heads.n > 0 || plan_heads.joined > 0) {   // [claude] planner step 1: the refill heads of this request
+                char hb[256] = ""; size_t hl = 0;
+                for (int i = 0; i < plan_heads.n && hl < sizeof(hb) - 48; ++i)
+                    hl += (size_t) std::snprintf(hb + hl, sizeof(hb) - hl, "%sdev%d %zu/%zu%s", i ? "," : "", plan_heads.dev[i],
+                                                 plan_heads.head[i], plan_heads.rows[i], plan_heads.paced[i] ? "" : " early");
+                std::fprintf(stderr, "strata plan: heads %s | before the first token: %zu rows in %.1f ms (%s)\n", hb[0] ? hb : "-",
+                             plan_heads.joined, plan_heads.join_ms, plan_heads.sync ? "refill" : "head join");
+                // [claude] per-context refill parity: the late cap per card a moved TP part's heads were held to (TP reads only)
+                char db[160] = ""; size_t dl = 0;
+                for (int i = 0; i < plan_heads.n && dl < sizeof(db) - 32; ++i)
+                    if (plan_heads.late_cap[i] >= 0)
+                        dl += (size_t) std::snprintf(db + dl, sizeof(db) - dl, "%sdev%d %lld", dl ? "," : "", plan_heads.dev[i],
+                                                     (long long) plan_heads.late_cap[i]);
+                if (dl > 0) std::fprintf(stderr, "strata plan: dp-parity late %s (HEAD_TP_KEEP %lld)\n", db, (long long) legacy_thresholds().head_tp_keep);
+            }
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
@@ -15630,6 +17446,9 @@ int main(int argc, char** argv) {
             consumed.reserve((size_t) (n + max_new + S));
             for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
             const char* finish = "length";
+            // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
+            bool req_hold_on = req_hold_n > 0 && req_hold_id >= 0;
+            auto cap_now = [&]() -> int64_t { return req_hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
@@ -15678,7 +17497,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: a request with %s decodes serially\n",
                                  pl_serial);
             }
-            if (pl_want && pl_serial == nullptr && !cancelled && produced_n < max_new) {
+            if (pl_want && pl_serial == nullptr && !cancelled && produced_n < cap_now()) {
                 pl_ran = true;
                 if (!pl_prepare(err)) {
                     std::printf("ERR %s\n", err.c_str());
@@ -16181,6 +18000,12 @@ int main(int argc, char** argv) {
                     chain_kind = 0;
                     int a = 0;
                     while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
+                    if (req_hold_on)   // (a hold bounds the commit: the server's next pass continues from it; no hold: as before)
+                        a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
+                                                               req_hold_n, req_hold_id, outp.data()),
+                                                           outp.data(), [&](int32_t y) {
+                            return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                        }) - 1;
                     if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
@@ -16191,8 +18016,9 @@ int main(int argc, char** argv) {
                     dec_T += A.T;
                     const bool nf = nonfinite_hit(V1(A), "decode");   // #879: none of its tokens goes out
                     bool eos = false;
-                    for (int i = 0; !nf && i <= a && produced_n < max_new && !eos; ++i) {
+                    for (int i = 0; !nf && i <= a && produced_n < cap_now() && !eos; ++i) {
                         std::printf("T %d\n", (int) outp[(size_t) i]);
+                        if (req_hold_on && (int64_t) outp[(size_t) i] == req_hold_id) req_hold_on = false;
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
@@ -16202,7 +18028,7 @@ int main(int argc, char** argv) {
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
-                    const bool last = nf || eos || produced_n >= max_new || stop_req.load();
+                    const bool last = nf || eos || produced_n >= cap_now() || stop_req.load();
                     const bool on = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
                     if (B.made) {   // the gate's calibration: would B have been on the path, by its estimate p_on
                         const bool would = a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
@@ -16337,6 +18163,7 @@ int main(int argc, char** argv) {
                 }
             }
             tr("decode start", n);
+            strata::core::conversation_checkpoint_release_held(strata::core::CkptRelease::decode_start, late.empty());   // P1
             // [claude] review M3: the stages hold [0, n - 1) here (the first window reads token n - 1): moving n recorded cell
             // n - 1 as moved, and STRATA_TP_BACK_SKIP then skipped its page on the way back when n % page_size == 0 (stale K/V
             // for the next live-continued turn)
@@ -16345,12 +18172,17 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (tp_on) tr("tp state moved", n);
-            while (!pl_ran && !cancelled && produced_n < max_new) {
-                int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
+            while (!pl_ran && !cancelled && produced_n < cap_now()) {
+#if defined(STRATA_HAVE_DFLASH2)
+                const bool df2_round = use_df2;   // [claude] df2q4: DFlash2 drafts this round (the MTP's chain rule does not apply)
+#else
+                constexpr bool df2_round = false;
+#endif
+                int T = use_mtp || df2_round ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
                 policy.set_context(p);
-                if (use_mtp && spec_cost && !first_window) {
+                if (use_mtp && spec_cost && !first_window && !df2_round) {
                     T = std::clamp(chain_rows, 1, S_mtp);
-                } else if (use_mtp && req_spec_min_p > 0.0) {
+                } else if ((use_mtp || df2_round) && req_spec_min_p > 0.0) {
                     T = 1;
                     double cum = 1.0;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) {
@@ -16358,6 +18190,11 @@ int main(int argc, char** argv) {
                         if (spec_cum_floor() > 0.0 && cum < spec_cum_floor()) break;
                         ++T;
                     }
+                }
+                if (df2_round && o.draft_conf > 0.0) {   // DFlash2's own confidence (as in the CLI run): the chance that every draft so far holds
+                    T = 1;
+                    double chain = 1.0;
+                    while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
                 }
                 if (first_window) T = merge_T > 0 ? merge_T : 1;
                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
@@ -16612,7 +18449,7 @@ int main(int argc, char** argv) {
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
-                if (use_mtp && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) dv.set_spec_q(mtp.spec_q(), T_mtp - 1);
+                if (use_mtp && !df2_round && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) dv.set_spec_q(mtp.spec_q(), T_mtp - 1);
                 if (!dv.run(T, window.data(), p, win_pool_fn, dv_pool_user, outv.data(), err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
@@ -16634,6 +18471,12 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                if (req_hold_on)   // (a hold bounds the commit: the server's next pass continues from it; no hold: as before)
+                    a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
+                                                           req_hold_n, req_hold_id, outv.data()),
+                                                       outv.data(), [&](int32_t y) {
+                        return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                    }) - 1;
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -16670,7 +18513,8 @@ int main(int argc, char** argv) {
                 const Clock::time_point tc1 = Clock::now();
                 dt_c_nf += msx(tc0, tc1);
                 bool commit_split = false;   // TP: card 0's commit in or beside the draft, card 1's after it
-                std::function<void()> commit0 = [&] { commit_ok = tpv[0].commit_one(a + 1, commit_err); };
+                bool commit0_ran = false;   // [claude] df2q4: a DFlash2 round never calls mtp.draft's `between`: card 0's commit runs below
+                std::function<void()> commit0 = [&] { commit0_ran = true; commit_ok = tpv[0].commit_one(a + 1, commit_err); };
                 if (tp_on && use_mtp && !nf_now && (tp_commit_thread || tp_draft_all)) {
                     commit_split = true;
                     if (tp_commit_thread) commit_thr = std::thread(commit0);
@@ -16705,8 +18549,9 @@ int main(int argc, char** argv) {
                 if (first_window) tr("first window done", p, T);
                 first_window = false;
                 bool eos = false;
-                for (int i = merged ? a : 0; i <= a && produced_n < max_new && !eos; ++i) {   // (merged: row T-1 only)
+                for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
                     std::printf("T %d\n", (int) outv[(size_t) i]);
+                    if (req_hold_on && (int64_t) outv[(size_t) i] == req_hold_id) req_hold_on = false;
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
@@ -16720,14 +18565,47 @@ int main(int argc, char** argv) {
                 dt_c_emit += msx(tc2, tw2);
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
-                if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
+                if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < cap_now())
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
-                const bool draft_now = use_mtp && !eos && produced_n < max_new;
-                const bool drafted = !draft_now ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p, nullptr,
-                                               commit_split && !tp_commit_thread ? &commit0 : nullptr);
+                const bool draft_now = (use_mtp || df2_round) && !eos && produced_n < cap_now();
+                bool drafted = true;
+#if defined(STRATA_HAVE_DFLASH2)
+                if (df2_round) {
+                    // [claude] df2q4: the committed rows (window rows 0..a at p..p+a) into the ring, then the block for the next window from
+                    // outv[a]; at the end of the request (no draft) the rows still go in, so the next turn of this conversation finds them
+                    if (a + 1 > strata::core::Dflash2Drafter::kRows) {
+                        drafted = false;
+                        err = "dflash2: a window committed more rows than a round takes";
+                    } else if (draft_now) {
+                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                        float pp[strata::core::Dflash2Drafter::kDrafts];
+                        drafted = df2.draft(df2v.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                        if (drafted) {
+                            for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                            df2.note_rows(window.data(), a + 1, p);
+                        }
+                    } else {
+                        drafted = df2.context(df2v.tap_dev(), a + 1, p, err);
+                        if (drafted) df2.note_rows(window.data(), a + 1, p);
+                    }
+                    if (!drafted && use_mtp) {   // the drafter refused: the MTP drafts from here on (its K/V lacks the rows DFlash2 drafted: weaker drafts, the same tokens)
+                        std::fprintf(stderr, "strata serve: --draft dflash2: %s; the MTP drafts instead from now on\n", err.c_str());
+                        err.clear();
+                        use_df2 = false;
+                        drafted = !draft_now || mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                    } else if (!drafted) {   // --draft-fallback none: no other drafter; the request goes on one token a round
+                        std::fprintf(stderr, "strata serve: --draft dflash2: %s; no drafter from now on (--draft-fallback none)\n", err.c_str());
+                        err.clear();
+                        use_df2 = false;
+                        drafted = true;
+                    }
+                } else
+#endif
+                drafted = !draft_now ||
+                          mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p, nullptr,
+                                    commit_split && !tp_commit_thread ? &commit0 : nullptr);
                 if (commit_split) {
-                    if (!draft_now && !tp_commit_thread) commit0();   // no draft ran: card 0's commit now
+                    if (!tp_commit_thread && !commit0_ran) commit0();   // no MTP draft ran (none, or DFlash2's): card 0's commit now
                     if (!tpv[1].commit_one(a + 1, err)) {   // card 1's commit, after the draft
                         if (commit_thr.joinable()) commit_thr.join();
                         if (adapt_thr.joinable()) adapt_thr.join();
@@ -16773,6 +18651,9 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
+            // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
+            // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
+            if (req_hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             // (review 2, P3, 2026-11-11: joining this after DONE measured no gain - 30K / 60K prompts, 8-token answers, IQ3 / Q4
             // 2-GPU, wall -0.3 .. +1.2% median of 8 - so it stays here)
             late_apply(true);
@@ -17001,6 +18882,7 @@ int main(int argc, char** argv) {
                     sl.p = p;
                     sl.produced = 1;
                     sl.max_new = admit_max_new;
+                    sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, req_hold_on);   // the thinking budget goes on in the slot's windows (req_hold_on: the first token was not ID)
                     sl.t0 = Clock::now();
                     sl.ids = live;
                     if (batch_mtp) {
@@ -17396,7 +19278,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
         }
 #endif
@@ -17727,7 +19609,7 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -17743,7 +19625,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
             use_df2 = false;
         }
-        if (use_df2 && !df2.bind(wt, &native_head, o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
+        if (use_df2 && !df2.bind(wt, &native_head, df2_vocab_path(), err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
@@ -17755,7 +19637,12 @@ int main(int argc, char** argv) {
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
             use_df2 = false;
         }
-        if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), the MTP layer stays as the fallback\n", o.draft_model.c_str(), df2.ms_capture);
+        if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), %s\n", o.draft_model.c_str(), df2.ms_capture,
+                                  df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
+        if (df2_solo && !use_df2) {   // [claude] df2q4: the reason is printed above; there is no MTP to draft instead
+            std::fprintf(stderr, "strata generate: --draft-fallback none: DFlash2 did not start and no MTP layer is loaded\n");
+            return 1;
+        }
 #endif
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
@@ -18091,6 +19978,11 @@ int main(int argc, char** argv) {
                 }
             }).detach();
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        const bool draft_on = use_mtp || use_df2;   // [claude] df2q4: some drafter proposes (--draft-fallback none: DFlash2 alone)
+#else
+        const bool draft_on = use_mtp;
+#endif
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -18191,7 +20083,7 @@ int main(int argc, char** argv) {
             window[0] = x;
             for (int i = 1; i < T; ++i) {
                 const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : use_mtp ? drafts[(size_t) i - 1]
+                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : draft_on ? drafts[(size_t) i - 1]
                                                     : at < oracle.size() ? (int32_t) oracle[at] : 0;
                 if (i >= T_mtp) d = cbuf[(size_t) (i - T_mtp)];
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
@@ -18290,7 +20182,7 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new || draft_next(T, a);
+            const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {

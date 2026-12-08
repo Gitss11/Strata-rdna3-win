@@ -52,12 +52,22 @@
 //     comparisons and that is the right trade here: n = 512, every comparison is independent, and the old
 //     version was O(k*n) with a serial `exp` inside.
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#if __has_include("strata/core/geometry_selected.hpp")
+#include <map>
+#include <mutex>
+#include <utility>
+#if defined(__HIPCC__)
+#include "q4_route_bodies.cuh"   // [claude] q4topk
+#include "strata/kernels/native_mmvq.hpp"   // [claude] q4topk: q4_route_shared_launch
+#endif
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -382,6 +392,69 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4lat (not compiled into the Flash-Next shape): Qwen4's 256-expert top-8 with the selection as two rank rounds
+// instead of k wave-0 argmax passes (each 5 dependent shuffle pairs; ~3.7 us of the fast kernel's ~5 us of work a call on
+// gfx1100): an expert's rank in its wave's 32 (8 float4 LDS reads), then the rank of the waves' top-k candidates among the
+// nw * k of them - the rank among all for every expert of the top k, since the experts above one of them are candidates
+// too; candidate slots (wave, local rank) are in index order among equal probabilities, so the order is the fast kernel's
+// (p descending, index ascending).  The max, the exponentials, the bracketed 1 / sum (and its serial fallback), p, the rank-
+// order renormalisation sum and the divisions are router_top10_fast_kernel's expressions: ids and weights are bitwise its
+// (rtk/mb.cpp: 65,536 rows with ties, equal rows, -inf and NaN, 0 mismatches).  A row with a NaN probability takes the fast
+// kernel's selection and tail verbatim.  One block of NE threads a token.
+template <int NE, int KK>
+__global__ void __launch_bounds__(NE) q4_topk_rank_kernel(const float* __restrict__ logits, int n_tokens,
+                                                  int* __restrict__ ids, float* __restrict__ weights) { STRATA_KACQ();
+    q4_topk_rank_body<NE, KK>(logits, n_tokens, ids, weights, (int) blockIdx.x);
+}
+
+// [claude] q4topk: the top-k and verify's resident_plan in one launch.  Each block is q4_topk_rank_kernel's (its body, so
+// ids and weights are bitwise its); the block that takes the last ticket of the launch's counter (every thread's release
+// fence before, its acquire fence after: no block waits on another, so nothing depends on co-residency) builds the plan
+// with resident_plan_kernel's body (verify_kernels.cu, copied line for line; threads 128.. of the block only take its
+// barriers) and puts the counter back to 0.  Saves the plan's launch (~2.4 us in a graph) on the MoE's serial chain.
+template <int NE, int KK>
+__global__ void __launch_bounds__(NE) q4_topk_plan_kernel(const float* __restrict__ logits, int n_tokens,
+                                                          int* __restrict__ ids_out, float* __restrict__ weights,
+                                                          RouterPlanArgs pa, unsigned* __restrict__ ctr) { STRATA_KACQ();
+    static_assert(NE >= kQ4PlanMax && NE % 32 == 0, "q4_topk_plan_kernel: the plan needs 128 threads of the block");
+    q4_topk_rank_body<NE, KK>(logits, n_tokens, ids_out, weights, (int) blockIdx.x);
+    __shared__ unsigned s_tk;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) s_tk = atomicAdd(ctr, 1u);
+    __syncthreads();
+    if (s_tk != gridDim.x - 1) return;
+    __threadfence();   // every wave: the other blocks' ids
+    if (threadIdx.x == 0) *ctr = 0u;
+    q4_plan_body(pa);
+}
+
+// the launch counters of q4_topk_plan_kernel: per device (module globals), one per plan buffer for the process's life
+// (q4_plan_ctr): two launches only share a counter when they write the same plan, which would race anyway
+constexpr int kQ4PlanSlots = 64;
+__device__ unsigned g_q4plan_ctr[kQ4PlanSlots];
+unsigned* q4_plan_ctr(const int32_t* pl) {
+    static std::mutex mu;
+    static std::map<std::pair<int, const int32_t*>, int> slot;
+    static int next[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return nullptr; }
+    unsigned* base = nullptr;
+    if (hipGetSymbolAddress((void**) &base, HIP_SYMBOL(g_q4plan_ctr)) != hipSuccess) { (void) cudaGetLastError(); return nullptr; }
+    std::lock_guard<std::mutex> g(mu);
+    auto it = slot.find({dev, pl});
+    if (it == slot.end()) {
+        if (next[dev] >= kQ4PlanSlots) return nullptr;
+        it = slot.emplace(std::make_pair(dev, pl), next[dev]++).first;
+    }
+    return base + it->second;
+}
+thread_local const RouterPlanArgs* t_plan = nullptr;   // router_top10_attach_plan's request, for this thread's next call
+thread_local bool t_plan_taken = false;
+
+#endif
+
 void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
                     int mode) {   // mode 0: router_top10_kernel, 1: the HIP fast kernel, 2: the fast kernel's serial path
     int threads = n_expert < RT_MAX_THREADS ? n_expert : RT_MAX_THREADS;
@@ -431,6 +504,26 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         static const bool old = std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr;
 #endif
         if (!old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude] q4lat: Qwen4's 256 x 8 routing on the rank kernel above (bitwise the fast kernel's; STRATA_Q4_TOPK=0: it)
+            static const bool q4_rank = [] { const char* v = std::getenv("STRATA_Q4_TOPK"); return v == nullptr || v[0] != '0'; }();
+            // [claude] q4topk: a plan attached (router_top10_attach_plan) rides in the top-k's launch (STRATA_Q4_TOPK_PLAN=0: apart)
+            static const bool q4_plan = [] { const char* v = std::getenv("STRATA_Q4_TOPK_PLAN"); return v == nullptr || v[0] != '0'; }();
+            const RouterPlanArgs* pa = t_plan;
+            t_plan = nullptr;
+            unsigned* pctr = nullptr;
+            if (q4_rank && q4_plan && pa != nullptr && n_expert == 256 && k == 8 && pa->n == n_tokens * k &&
+                pa->ids == ids && pa->n <= kQ4PlanMax && q4_route_shared_launch(logits, n_tokens, ids, weights, pa, stream)) {
+                t_plan_taken = true;   // [claude] q4topk: with the shared expert's tiles (native_mmvq.cu)
+            } else if (q4_rank && q4_plan && pa != nullptr && n_expert == 256 && k == 8 && pa->n == n_tokens * k &&
+                pa->ids == ids && pa->n <= kQ4PlanMax && (pctr = q4_plan_ctr(pa->pl)) != nullptr) {
+                q4_topk_plan_kernel<256, 8><<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_tokens, ids, weights,
+                                                                                                    *pa, pctr);
+                t_plan_taken = true;
+            } else if (q4_rank && n_expert == 256 && k == 8)
+                q4_topk_rank_kernel<256, 8><<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_tokens, ids, weights);
+            else
+#endif
             launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) {
@@ -493,5 +586,26 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         }
     }
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+void router_top10_attach_plan(const RouterPlanArgs* plan) {
+#if defined(__HIPCC__)
+    t_plan = plan;
+    t_plan_taken = false;
+#else
+    (void) plan;
+#endif
+}
+bool router_top10_plan_taken() {
+#if defined(__HIPCC__)
+    const bool r = t_plan_taken;
+    t_plan_taken = false;
+    t_plan = nullptr;
+    return r;
+#else
+    return false;
+#endif
+}
+#endif
 
 }  // namespace strata::kernels
