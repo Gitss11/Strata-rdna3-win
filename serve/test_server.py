@@ -957,7 +957,7 @@ class ConfigApiKey(unittest.TestCase):
         import serve.server as S
         seen = {}
 
-        def fake_serve(svc, host=None, port=None):
+        def fake_serve(svc, host=None, port=None, httpd=None):
             seen["key"] = svc.api_key
             raise _Reached
 
@@ -990,6 +990,41 @@ class ConfigApiKey(unittest.TestCase):
         code, key, err = self.run_main({})
         self.assertEqual((code, key), (0, ""))
         self.assertNotIn("is empty", err)
+
+
+class PortReservedDuringLoad(unittest.TestCase):
+    """The listener opened before the model loads stays open until the API starts serving it."""
+
+    def test_main_keeps_the_listener_until_serving(self):
+        import serve.server as S
+        reserved = {}
+
+        def fake_serve(svc, host=None, port=None, httpd=None):
+            reserved["httpd"] = httpd
+            probe = socket.socket(httpd.address_family, socket.SOCK_STREAM)
+            try:
+                with self.assertRaises(OSError):
+                    probe.bind(httpd.server_address)
+            finally:
+                probe.close()
+            raise _Reached
+
+        with mock.patch.object(S, "serve", fake_serve), \
+                mock.patch.object(sys, "argv", ["server.py", "--engine", "mock", "--port", "0"]):
+            with self.assertRaises(_Reached):
+                S.main()
+
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, httpd=reserved["httpd"])
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{httpd.server_address[1]}/v1/models", timeout=10) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 class ApiKeyForms(unittest.TestCase):
