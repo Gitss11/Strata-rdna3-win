@@ -14,8 +14,10 @@
 
 #include <algorithm>
 #include <csignal>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -933,6 +935,7 @@ void Dflash2Drafter::hs_free() {
 // the faulting address (dmesg) can be mapped to its allocation.  Async-signal-safe (open/read/write only).
 namespace {
 void diag_maps_on_abort(int sig) {
+#ifndef _WIN32
     const int fd = ::open("/proc/self/maps", O_RDONLY);
     if (fd >= 0) {
         static const char h[] = "strata diag: /proc/self/maps at abort\n";
@@ -941,6 +944,7 @@ void diag_maps_on_abort(int sig) {
         for (ssize_t n; (n = ::read(fd, b, sizeof(b))) > 0;) (void) !::write(2, b, (size_t) n);
         ::close(fd);
     }
+#endif
     ::signal(sig, SIG_DFL);
     ::raise(sig);
 }
