@@ -18,7 +18,7 @@
   "--expert-profile",
   "@STRATA@/data/expert-profile.bin",
   "--spec",
-  "4",
+  "3",
   "--spec-min-p",
   "0.5",
   "--mtp",
@@ -114,12 +114,11 @@
   "presence_penalty": 0.0
  },
  "vision": {
-  "exe": "@STRATA@/engine/strata-vision-hip",
+  "exe": "@STRATA@/engine/strata-vision",
   "mmproj": "@DATA@/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
   "model": "@DATA@/models/unsloth-UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
-  "gpu": true,
+  "gpu": false,
   "max_tokens": 4096,
-  "threads": 16,
-  "cpu_exe": "@STRATA@/engine/strata-vision"
+  "threads": 16
  }
 }
