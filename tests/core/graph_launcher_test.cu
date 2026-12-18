@@ -31,7 +31,11 @@ int main(int argc, char** argv) {
     const bool threaded = !(argc > 1 && std::strcmp(argv[1], "--inline") == 0);
 #if defined(__HIP_PLATFORM_AMD__)
     // a hardware queue smaller than the graph, as on Windows (verify windows of ~2,000 nodes blocked hipGraphLaunch)
+#if defined(_WIN32)
+    _putenv_s("ROC_AQL_QUEUE_SIZE", "1024");
+#else
     setenv("ROC_AQL_QUEUE_SIZE", "1024", 0);
+#endif
 #endif
     constexpr int kTicks = 4096;
     cudaStream_t stream;
@@ -41,7 +45,8 @@ int main(int argc, char** argv) {
     gpu(cudaHostGetDevicePointer((void**) &flag, host, 0));
     gpu(cudaMalloc(&value, sizeof(unsigned)));
     gpu(cudaMalloc(&snap, sizeof(unsigned)));
-    gpu(cudaMemset(value, 0, sizeof(unsigned)));
+    gpu(cudaMemsetAsync(value, 0, sizeof(unsigned), stream));   // same stream: a non-blocking stream has no implicit order with the default one
+    gpu(cudaStreamSynchronize(stream));
     *(volatile unsigned*) host = 0;
     // one graph per doorbell value, so each launch waits for its own ring
     constexpr int kLaunches = 3;

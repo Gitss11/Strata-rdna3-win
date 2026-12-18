@@ -217,8 +217,14 @@ const Api& api() {
             (void) hipGetLastError();
             return;
         }
-        // gfx1201 reports a 4 KiB minimum granularity; the elastic range works in 2 MiB chunks like CUDA's (any multiple of the minimum)
+        // gfx1201 reports a 4 KiB minimum granularity; the elastic range works in 2 MiB chunks like CUDA's (any multiple of
+        // the minimum).  On Windows (ROCm 10.2 observed) hipMemset over a 2 MiB VMM chunk hangs the device from ~1 MiB up
+        // (4 MiB and 64 MiB chunks memset fine), and the elastic K/V zeroes each chunk with cudaMemset, so use 4 MiB there.
+#if defined(_WIN32)
+        const uint64_t want = 4ull << 20;
+#else
         const uint64_t want = 2ull << 20;
+#endif
         a.gran = g >= want ? g : (want + g - 1) / g * g;
 #if STRATA_VMM_PER_DEVICE
         if (hipGetDeviceCount(&a.n_dev) != hipSuccess || a.n_dev < 1) { (void) hipGetLastError(); a.n_dev = 1; }
@@ -401,19 +407,30 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
         dl[nd].flags = hipMemAccessFlagsProtReadWrite;
         ++nd;
     }
-    const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
-                                         dl, (size_t) nd);
 #else
-    hipMemAccessDesc d{};
-    d.location.type = hipMemLocationTypeDevice;
-    d.location.id = a.dev;
-    d.flags = hipMemAccessFlagsProtReadWrite;
-    const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
-                                         &d, 1);
+    hipMemAccessDesc one{};
+    one.location.type = hipMemLocationTypeDevice;
+    one.location.id = a.dev;
+    one.flags = hipMemAccessFlagsProtReadWrite;
+    hipMemAccessDesc* const dl = &one;
+    const int nd = 1;
 #endif
-    const bool ok = e == hipSuccess;
-    if (!ok) fail("hipMemSetAccess", e);
-    return ok;
+    // HIP (ROCm 10.2 / Windows observed): one hipMemSetAccess call over several separately mapped chunks returns
+    // hipErrorInvalidValue; each chunk is its own mapping, so the access is set chunk by chunk when the span is refused
+    const int64_t n = hi - lo;
+    const hipError_t span = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran),
+                                            (size_t) n * a.gran, dl, (size_t) nd);
+    if (span == hipSuccess) return true;
+    (void) hipGetLastError();
+    for (int64_t i = lo; i < hi; ++i) {
+        const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran,
+                                             dl, (size_t) nd);
+        if (e != hipSuccess) {
+            fail("hipMemSetAccess", e);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {

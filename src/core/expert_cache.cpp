@@ -270,11 +270,17 @@ bool seg_granularity(int dev, uint64_t& gran) {
     if (e != hipSuccess || g == 0) {
         (void) hipGetLastError();
         e = hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityMinimum);
-        if (e != hipSuccess || g == 0) { (void) hipGetLastError(); return false; }
-        // gfx1201 reports a 4 KiB minimum granularity; 2 MiB segments like CUDA's are a multiple of it
-        const uint64_t want = 2ull << 20;
-        if (g < want) g = (size_t) ((want + g - 1) / g * g);
     }
+    if (e != hipSuccess || g == 0) { (void) hipGetLastError(); return false; }
+    // gfx1201 reports a 4 KiB minimum granularity, this card 64 KiB recommended; the segments are at least 2 MiB like
+    // CUDA's (any multiple of the minimum).  On Windows (ROCm 10.2 observed) hipMemset over a 2 MiB VMM chunk hangs
+    // the device from ~1 MiB up (4 MiB and larger chunks memset fine), and open() zeroes the arena, so 4 MiB there.
+#if defined(_WIN32)
+    const uint64_t want = 4ull << 20;
+#else
+    const uint64_t want = 2ull << 20;
+#endif
+    if (g < want) g = (size_t) ((want + g - 1) / g * g);
     gran = (uint64_t) g;
     return true;
 }
