@@ -1,16 +1,24 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 
-// #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
-// the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-#define STRATA_EC_NO_VMM 1
-#endif
-
 #include <thread>
 #include <mutex>
 #include <cuda_runtime.h>
-#if !defined(STRATA_EC_NO_VMM)
+#if defined(STRATA_USE_HIP)
+#include <hip/hip_version.h>   // HIP_VERSION_MAJOR: the hipMem* virtual memory calls need ROCm 6+
+#endif
+
+// #533's segmented cache uses virtual memory management: CUDA's cuMem* through the runtime's entry points, or on
+// HIP (ROCm 6+) the hipMem* equivalents (hipMemAddressReserve / hipMemCreate / hipMemMap / hipMemSetAccess), which
+// are ordinary runtime functions there.  The gfx906 compat build (PR #638) and Metal keep the one-allocation cache.
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || \
+    (defined(STRATA_USE_HIP) && !(defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6))
+#define STRATA_EC_NO_VMM 1
+#endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_EC_NO_VMM)
+#include <hip/hip_runtime_api.h>   // #533: the virtual memory management types and functions (runtime calls on HIP)
+#endif
+#if !defined(STRATA_EC_NO_VMM) && !defined(STRATA_USE_HIP)
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
 #endif
 
@@ -213,11 +221,102 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 
 ExpertCache::~ExpertCache() { close(); }
 
-// ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
-// runtime (no link against the driver library): one address range for the whole arena, backed by physical segments,
-// and the tail's segments unmapped / mapped again later.  Nothing here runs unless a segment size was set.
+// ---- #533: the segmented arena (--vram-elastic).  One address range for the whole arena, backed by physical
+// segments, and the tail's segments unmapped / mapped again later.  CUDA: the driver API's virtual memory functions,
+// looked up through the runtime (no link against the driver library).  HIP (ROCm 6+): the hipMem* runtime functions
+// (hipMemAddressReserve / hipMemCreate / hipMemMap / hipMemSetAccess).  Nothing here runs unless a segment size was set.
 #if !defined(STRATA_EC_NO_VMM)
 namespace {
+#if defined(STRATA_USE_HIP)
+using SegVa = void*;
+#else
+using SegVa = CUdeviceptr;
+#endif
+
+#if defined(STRATA_USE_HIP)
+// HIP: ordinary runtime calls.  The device support and granularity are read here (once) rather than per segment.
+struct SegApi {
+    bool ok = false;
+    int dev = -1;
+};
+const SegApi& seg_api() {
+    static const SegApi a = [] {
+        SegApi x;
+        int dev = 0, supported = 0;
+        if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return x; }
+        if (hipDeviceGetAttribute(&supported, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess ||
+            !supported) {
+            (void) hipGetLastError();
+            return x;
+        }
+        x.dev = dev;
+        x.ok = true;
+        return x;
+    }();
+    return a;
+}
+hipMemAllocationProp hip_device_prop(int dev) {
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.requestedHandleType = hipMemHandleTypeNone;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = dev;
+    return prop;
+}
+bool seg_granularity(int dev, uint64_t& gran) {
+    const hipMemAllocationProp prop = hip_device_prop(dev);
+    size_t g = 0;
+    hipError_t e = hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended);
+    if (e != hipSuccess || g == 0) {
+        (void) hipGetLastError();
+        e = hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityMinimum);
+        if (e != hipSuccess || g == 0) { (void) hipGetLastError(); return false; }
+        // gfx1201 reports a 4 KiB minimum granularity; 2 MiB segments like CUDA's are a multiple of it
+        const uint64_t want = 2ull << 20;
+        if (g < want) g = (size_t) ((want + g - 1) / g * g);
+    }
+    gran = (uint64_t) g;
+    return true;
+}
+bool seg_reserve(int /*dev*/, SegVa& va, size_t bytes) {
+    void* p = nullptr;
+    if (hipMemAddressReserve(&p, bytes, 0, nullptr, 0) != hipSuccess || p == nullptr) {
+        (void) hipGetLastError();
+        return false;
+    }
+    va = p;
+    return true;
+}
+bool seg_map_segment(int dev, SegVa va, size_t bytes, unsigned long long& handle) {
+    const hipMemAllocationProp prop = hip_device_prop(dev);
+    hipMemGenericAllocationHandle_t h = nullptr;
+    if (hipMemCreate(&h, bytes, &prop, 0) != hipSuccess) { (void) hipGetLastError(); return false; }
+    if (hipMemMap(va, bytes, 0, h, 0) != hipSuccess) { (void) hipGetLastError(); (void) hipMemRelease(h); return false; }
+    hipMemAccessDesc access{};
+    access.location.type = hipMemLocationTypeDevice;
+    access.location.id = dev;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    if (hipMemSetAccess(va, bytes, &access, 1) != hipSuccess) {
+        (void) hipGetLastError();
+        (void) hipMemUnmap(va, bytes);
+        (void) hipMemRelease(h);
+        return false;
+    }
+    handle = (unsigned long long) (uintptr_t) h;
+    return true;
+}
+bool seg_unmap(SegVa va, size_t bytes) {
+    if (hipMemUnmap(va, bytes) != hipSuccess) { (void) hipGetLastError(); return false; }
+    return true;
+}
+bool seg_release(unsigned long long h) {
+    if (hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h) != hipSuccess) { (void) hipGetLastError(); return false; }
+    return true;
+}
+void seg_address_free(SegVa va, size_t bytes) {
+    if (hipMemAddressFree(va, bytes) != hipSuccess) (void) hipGetLastError();
+}
+#else  // CUDA
 struct Vmm {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
     CUresult (CUDAAPI* attribute)(int*, CUdevice_attribute, CUdevice) = nullptr;
@@ -291,17 +390,33 @@ bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned l
     handle = (unsigned long long) h;
     return true;
 }
+#endif
 }  // namespace
 #endif
 
 bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 #if defined(STRATA_EC_NO_VMM)
     (void) want;
-    err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
+    err = "ExpertCache: --vram-elastic (a segmented expert cache) needs CUDA or ROCm 6+";
     return false;
 #else
+    int dev = 0;
+    uint64_t g = 0;
+#if defined(STRATA_USE_HIP)
+    const SegApi& a = seg_api();
+    if (!a.ok) {
+        err = "ExpertCache: --vram-elastic needs the driver's virtual memory management, which this GPU or driver "
+              "does not offer";
+        return false;
+    }
+    dev = a.dev;
+    if (!seg_granularity(dev, g) || g == 0) {
+        err = "ExpertCache: cannot read the driver's allocation granularity";
+        return false;
+    }
+#else
     const Vmm& v = vmm();
-    int dev = 0, supported = 0;
+    int supported = 0;
     CUdevice cu = 0;
     if (!v.ok || cudaGetDevice(&dev) != cudaSuccess || v.device_get(&cu, dev) != CUDA_SUCCESS ||
         v.attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) != CUDA_SUCCESS ||
@@ -316,14 +431,22 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         err = "ExpertCache: cannot read the driver's allocation granularity";
         return false;
     }
-    const uint64_t g = (uint64_t) gran;
+    g = (uint64_t) gran;
+#endif
     const uint64_t total = (want + g - 1) / g * g;
     seg_ = (int64_t) (((uint64_t) seg_req_ + g - 1) / g * g);
-    CUdeviceptr va = 0;
+    SegVa va{};
+#if defined(STRATA_USE_HIP)
+    if (!seg_reserve(dev, va, (size_t) total)) {
+        err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
+        return false;
+    }
+#else
     if (v.reserve(&va, (size_t) total, 0, 0, 0) != CUDA_SUCCESS) {
         err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
         return false;
     }
+#endif
     base_ = reinterpret_cast<uint8_t*>(va);
     reserved_ = total;
     for (uint64_t at = 0; at < total; at += (uint64_t) seg_) {
@@ -331,8 +454,14 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         seg_size_.push_back((int64_t) std::min<uint64_t>((uint64_t) seg_, total - at));
     }
     for (size_t i = 0; i < segs_.size(); ++i) {
-        if (!map_segment(v, dev, va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i],
-                         segs_[i])) {
+#if defined(STRATA_USE_HIP)
+        const SegVa at_va = (SegVa) (base_ + i * (size_t) seg_);
+        const bool mapped = seg_map_segment(dev, at_va, (size_t) seg_size_[i], segs_[i]);
+#else
+        const bool mapped = map_segment(v, dev, va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_),
+                                        (size_t) seg_size_[i], segs_[i]);
+#endif
+        if (!mapped) {
             char buf[200];
             std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
                           "segmented cache could not be allocated", i + 1, segs_.size(),
@@ -349,8 +478,16 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 
 void ExpertCache::release_segmented() {
 #if !defined(STRATA_EC_NO_VMM)
-    const Vmm& v = vmm();
     if (base_ != nullptr) cudaDeviceSynchronize();
+#if defined(STRATA_USE_HIP)
+    for (size_t i = 0; i < segs_.size(); ++i)
+        if (segs_[i] != 0) {
+            (void) seg_unmap((SegVa) (base_ + i * (size_t) seg_), (size_t) seg_size_[i]);
+            (void) seg_release(segs_[i]);
+        }
+    if (base_ != nullptr && reserved_ > 0) seg_address_free((SegVa) base_, (size_t) reserved_);
+#else
+    const Vmm& v = vmm();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     for (size_t i = 0; i < segs_.size(); ++i)
         if (segs_[i] != 0) {
@@ -358,6 +495,7 @@ void ExpertCache::release_segmented() {
             v.release((CUmemGenericAllocationHandle) segs_[i]);
         }
     if (base_ != nullptr && reserved_ > 0) v.address_free(va, (size_t) reserved_);
+#endif
 #endif
     segs_.clear();
     seg_size_.clear();
@@ -390,7 +528,6 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     (void) keep_bytes;
     return false;
 #else
-    const Vmm& v = vmm();
     int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
     while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
     if (keep >= mapped_segs_) return true;
@@ -398,6 +535,19 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+#if defined(STRATA_USE_HIP)
+    for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
+        const SegVa p = (SegVa) (base_ + (size_t) i * (size_t) seg_);
+        if (!seg_unmap(p, (size_t) seg_size_[(size_t) i]) || !seg_release(segs_[(size_t) i])) {
+            err = "the driver refused to release an expert-cache segment";
+            live_slots_ = slots_within(mapped_bytes());
+            return false;
+        }
+        segs_[(size_t) i] = 0;
+        mapped_segs_ = i;
+    }
+#else
+    const Vmm& v = vmm();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
         const CUdeviceptr p = va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_);
@@ -410,6 +560,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         segs_[(size_t) i] = 0;
         mapped_segs_ = i;
     }
+#endif
     live_slots_ = slots_within(mapped_bytes());
     return true;
 #endif
@@ -424,9 +575,24 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
     (void) want_bytes;
     return false;
 #else
-    const Vmm& v = vmm();
     int dev = 0;
     cudaGetDevice(&dev);
+#if defined(STRATA_USE_HIP)
+    int64_t at = mapped_bytes();
+    while (mapped_segs_ < (int64_t) segs_.size() && at + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
+        const size_t i = (size_t) mapped_segs_;
+        if (!seg_map_segment(dev, (SegVa) (base_ + i * (size_t) seg_), (size_t) seg_size_[i], segs_[i])) {
+            err = "the driver has no VRAM for another expert-cache segment";
+            live_slots_ = slots_within(mapped_bytes());
+            return false;
+        }
+        at += seg_size_[i];
+        ++mapped_segs_;
+    }
+    live_slots_ = slots_within(mapped_bytes());
+    return true;
+#else
+    const Vmm& v = vmm();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     int64_t at = mapped_bytes();
     while (mapped_segs_ < (int64_t) segs_.size() && at + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
@@ -443,6 +609,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
     }
     live_slots_ = slots_within(mapped_bytes());
     return true;
+#endif
 #endif
 }
 
