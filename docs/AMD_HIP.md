@@ -162,6 +162,15 @@ On a PC with no NVIDIA card Strata can use, the AMD card is chosen by itself; wi
   card's HIP number: with an integrated Radeon that is device 1, not 0 (#325). From then on setup lists the AMD cards
   as HIP numbers them, so `--gpu N` and the config's `"gpu"` are HIP numbers.
 - **Differences from Windows-on-NVIDIA and Linux-on-AMD:** one card per model (`--gpus` is Linux-only for now), no calibration.
+- **Pinned expert arena (#3431, backported from upstream):** the HIP runtime gives each page-locked range of the arena a second
+  address for the GPU, and it takes any pointer of the process inside that range for the arena. Through the engine built
+  2026-12-18 about one start in four on an RX 7900 XTX (i5-14600K, Windows 11, ROCm 10.2) had the engine thread's stack there
+  (the same symptom was reported upstream on an R9700): every long prompt was then read wrong until a restart, with no error
+  (the log shows `KV streaming: 100.00% of 0 block reads` for each long prompt). The engine now keeps the address space below
+  1 TiB reserved, so its stacks and other memory are placed above the GPU addresses, and it reserves each GPU address range
+  while the arena is pinned. When a range's GPU address still covers memory in use, that range and the ones after it stay
+  unpinned and the log says so (`strata pin: ... (#3431)`); that start reads prompts more slowly but correctly.
+  `STRATA_STACK_ISOLATE=0` runs the engine as before, without the reservation below 1 TiB.
 - Two Windows-only engine details (#247, #325): hipBLAS can return success and still leave `hipErrorInvalidValue`
   set after some BF16/FP16 GEMMs (seen on gfx1201); the engine clears that one stale error after a GEMM that
   succeeded, on Windows only. `hipHostGetDevicePointer` returns the host pointer itself on Windows: kernels read

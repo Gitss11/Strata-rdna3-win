@@ -18,7 +18,7 @@
   "--expert-profile",
   "@STRATA@/data/expert-profile.bin",
   "--spec",
-  "3",
+   "3",
   "--spec-min-p",
   "0.5",
   "--mtp",
@@ -46,7 +46,7 @@
   "--pcie-frac",
   "0",
   "--vram-reserve-mib",
-  "512",
+   "3072",
   "--pool-workers",
   "12",
   "--mtp-q4",
@@ -114,11 +114,17 @@
   "presence_penalty": 0.0
  },
  "vision": {
-  "exe": "@STRATA@/engine/strata-vision",
+  "exe": "@STRATA@/engine/strata-vision-hip",
   "mmproj": "@DATA@/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
   "model": "@DATA@/models/unsloth-UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
-  "gpu": false,
-  "max_tokens": 4096,
-  "threads": 16
- }
+  "gpu": true,
+  "max_tokens": 2048,
+  "threads": 16,
+  "cpu_exe": "@STRATA@/engine/strata-vision",
+  "elastic": true,
+  "elastic_mib": 2048,
+  "elastic_idle_s": 120
+ },
+ "vram_elastic": true,
+ "vram_segment_mib": 512
 }
