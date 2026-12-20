@@ -59,7 +59,8 @@ the kernel's amdgpu driver (no ROCm install needed):
 - **Limits for now:** Setup does not offer the tuning
   (calibration) on AMD yet: its controls are being checked on HIP one at a time (#566). Since 0.1.39 a tuning run by
   hand (`./setup.sh --calibrate`) is saved for the AMD card it ran on and reused when setup runs again. The Monitor
-  shows the card's load, VRAM, temperature and power from Linux sysfs (0.1.32).
+  shows the card's load, VRAM, temperature and power from Linux sysfs (0.1.32); on Windows the same readings come from
+  the driver's AMD Display Library (ADL2, `atiadlxx.dll`) and the PCIe link from Device Manager (#4884).
 
 The rest of setup is the same as on NVIDIA: the model download, the start script, the server.
 

@@ -573,6 +573,12 @@ On a Mac (Metal backend) the Monitor's GPU load and VRAM come from IOKit's IOAcc
 Utilization % and its in-use system memory, against the device's Metal working set - and the card says the rest: there
 is no temperature or power reading without root (`powermetrics`), and an Apple Silicon GPU sits on the die, so there is
 no PCIe link. The engine's own VRAM figures are in its log.
+
+On Windows with an AMD card (HIP backend) the Monitor's GPU load, VRAM, temperature and power come from the driver's own
+AMD Display Library (ADL2, `atiadlxx.dll`, the interface HWInfo and LibreHardwareMonitor use), so no ROCm or extra package
+is needed; the PCIe link (generation and width) comes from Device Manager's Plug-and-Play record and ADL's lane count.
+An integrated Radeon has no PCIe link to show. A card whose driver does not answer (or a PC where `atiadlxx.dll` is
+missing) shows "not available" with the reason instead of a dash.
 - **About:** the model and engine settings, and the addresses to connect other apps.
 
 `http://127.0.0.1:8080/?q=your question` opens it with a new chat already asking. The API is at
