@@ -2690,11 +2690,13 @@ class Vision:
         self.cache: dict[str, tuple[Path, int]] = {}
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
-        # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
+        # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down); elastic_check_s is the interval of
+        # the periodic VRAM rebalance (Service._rebalance_vram)
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = int(cfg.get("elastic_mib") or 2048)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+        self.elastic_check_s = float(cfg.get("elastic_check_s") or 60)
         if not lazy and not self.elastic:
             self._start()
 
@@ -4000,6 +4002,12 @@ class Service:
         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
+        self.vram_baseline_mib = None                    # VRAM free with the engine's full cache at its start (INFO)
+        try:
+            self.vram_baseline_mib = int((getattr(engine, "info", None) or {}).get("vram_free_mib"))
+        except (TypeError, ValueError):
+            pass                                         # an engine that is not loaded yet: captured at its load
+        self.vram_probe_mib = None                       # last free-VRAM reading the periodic rebalance acted on
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
@@ -4260,11 +4268,31 @@ class Service:
         return (self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
                 and not getattr(self.vision, "elastic", False))
 
-    def _engine_reserve(self) -> int | None:
-        """The VRAM the engine keeps free for other programs outside an elastic encoder's turn: the last POST /v1/vram
-        reserve, or 0 when none was asked (the cache grows back to its full size; None would leave the reserve the engine
-        started with, a segment or more below the size it had)."""
-        return self.vram_reserve if self.vram_reserve_asked else 0
+    def _start_reserve(self) -> int:
+        """--vram-reserve-mib the engine was started with (0 when the engine object has no spawn args)."""
+        spawn = getattr(self.engine, "spawn", None)
+        args = spawn[1] if isinstance(spawn, (tuple, list)) and len(spawn) > 1 else None
+        if isinstance(args, (tuple, list)):
+            try:
+                i = list(args).index("--vram-reserve-mib")
+                return max(0, int(args[i + 1]))
+            except (ValueError, IndexError, TypeError):
+                pass
+        return 0
+
+    def _engine_reserve(self) -> int:
+        """The VRAM the expert cache leaves free outside an elastic encoder's turn: the last POST /v1/vram reserve, or
+        the VRAM the engine reported free once its full cache was loaded at startup (the cache is grown back to that
+        size, not past it)."""
+        if self.vram_reserve_asked and self.vram_reserve is not None:
+            return max(0, int(self.vram_reserve))
+        if self.vram_baseline_mib is None:
+            raw = (getattr(self.engine, "info", None) or {}).get("vram_free_mib")
+            try:
+                self.vram_baseline_mib = int(raw) if raw is not None else self._start_reserve()
+            except (TypeError, ValueError):
+                self.vram_baseline_mib = self._start_reserve()
+        return self.vram_baseline_mib
 
     def _vision_up(self):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
@@ -4276,8 +4304,9 @@ class Service:
             return
         if hasattr(self.engine, "vram") and self.loaded():
             try:
-                out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
+                out = self.engine.vram(self._engine_reserve() + v.elastic_mib)
                 self.vision_held = True
+                self.vram_probe_mib = None
                 print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                       f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
             except ValueError as e:
@@ -4290,6 +4319,40 @@ class Service:
         free1 = self.free_vram_mib()
         took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
         print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{took}", flush=True)
+
+    def _rebalance_vram(self) -> str:
+        """Every elastic_check_s: stop an idle encoder (it gives its VRAM back) and, when the card's free VRAM has
+        moved since the last check (another program closed or took memory), resize the expert cache so the reserve
+        stays free: the cache grows back into VRAM that came free and shrinks when other programs hold it, so decode
+        never falls into driver paging (#2065).  Returns "down", "busy" (a request holds the turn or a picture is
+        still due), "nothing" (no change needed) or "rebalanced"."""
+        v = self.vision
+        if not getattr(v, "elastic", False):
+            return "nothing"
+        if self.vision_held or v.alive():
+            return self._vision_idle_down()
+        if not (hasattr(self.engine, "vram") and self.loaded()):
+            return "nothing"
+        free = self.free_vram_mib()
+        if free is not None and self.vram_probe_mib is not None and abs(free - self.vram_probe_mib) < 256:
+            return "nothing"                         # the card's free VRAM did not move: nothing to redistribute
+        if not self.fifo.acquire(blocking=False):
+            return "busy"
+        try:
+            if not (hasattr(self.engine, "vram") and self.loaded()):
+                return "nothing"
+            info = getattr(self.engine, "info", None) or {}
+            cur = int((info.get("vram") or {}).get("expert_cache_mib") or info.get("expert_cache_mib") or 0)
+            out = self.engine.vram(self._engine_reserve())
+            self.vram_probe_mib = self.free_vram_mib()
+            if cur == 0 or int(out.get("expert_cache_mib") or 0) != cur:
+                print(f"[strata] VRAM: rebalanced ({out.get('vram_free_mib')} MiB free, expert cache "
+                      f"{out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB)", flush=True)
+            return "rebalanced"
+        except (ValueError, EngineDied):
+            return "nothing"
+        finally:
+            self.fifo.release()
 
     def _vision_idle_down(self, force: bool = False) -> str:
         """An elastic encoder idle for elastic_idle_s (or force) stops, and the expert cache takes its VRAM back:
@@ -4306,6 +4369,7 @@ class Service:
             v.unload()
             if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
                 out = self.engine.vram(self._engine_reserve())
+                self.vram_probe_mib = self.free_vram_mib()
                 print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture; "
                       f"the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                       f"{out.get('expert_cache_full_mib')} MiB)", flush=True)
@@ -4318,16 +4382,23 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False):
             return
+        check = max(1.0, float(getattr(v, "elastic_check_s", 60)))
         print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
-              f"without one; while it runs the expert cache keeps {v.elastic_mib} MiB free for it", flush=True)
+              f"without one; while it runs the expert cache keeps {v.elastic_mib} MiB free for it; the VRAM is checked "
+              f"every {check:g} s", flush=True)
 
         def loop():
+            last = time.time()
+            tick = max(1.0, min(check, 30.0, v.elastic_idle_s / 4))
             while True:
-                time.sleep(max(1.0, min(30.0, v.elastic_idle_s / 4)))
+                time.sleep(tick)
                 try:
                     self._vision_idle_down()
-                except Exception as e:                 # tried again at the next turn; the thread keeps running
-                    print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
+                    if time.time() - last >= check:
+                        last = time.time()
+                        self._rebalance_vram()
+                except Exception as e:                 # tried again at the next check; the thread keeps running
+                    print(f"[strata] images: rebalancing VRAM: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
     def free_vram_mib(self) -> int | None:
@@ -4425,6 +4496,12 @@ class Service:
             if isinstance(e, OSError):
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
+        self.vram_baseline_mib = None                    # the new engine's own INFO free VRAM (see _engine_reserve)
+        try:
+            self.vram_baseline_mib = int((getattr(self.engine, "info", None) or {}).get("vram_free_mib"))
+        except (TypeError, ValueError):
+            pass
+        self.vram_probe_mib = None
         print("[strata] the engine is running again", flush=True)
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
             images_api.restore_session(self)
@@ -4456,8 +4533,9 @@ class Service:
                 self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
                 return {"status": "not loaded", "reserve_mib": reserve_mib,
                         "note": "applied when the model loads"}
-            # an elastic encoder that runs keeps its VRAM on top of the asked reserve
-            out = self.engine.vram((reserve_mib or 0) + self.vision.elastic_mib if self.vision_held else reserve_mib)
+            # an elastic encoder that runs keeps its VRAM on top of the asked reserve (None: the start's)
+            base = reserve_mib if reserve_mib is not None else self._start_reserve()
+            out = self.engine.vram(base + self.vision.elastic_mib if self.vision_held else reserve_mib)
             self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
             print(f"[strata] VRAM: {out.get('vram_free_mib')} MiB free, expert cache {out.get('expert_cache_mib')} of "
                   f"{out.get('expert_cache_full_mib')} MiB ({out.get('expert_slots')} experts)", flush=True)
@@ -4549,6 +4627,8 @@ class Service:
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
             self.vision_held = False
+            self.vram_baseline_mib = None
+            self.vram_probe_mib = None
             print(f"[strata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
                   "the next request loads it again", flush=True)
             return "unloaded"

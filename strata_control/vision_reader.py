@@ -155,6 +155,7 @@ def cpu_fallback(vision_cfg: dict) -> dict | None:
     """The same section for the CPU reader, when the GPU reader has one to fall back on; None otherwise."""
     if not vision_cfg.get("gpu") or not vision_cfg.get("cpu_exe"):
         return None
-    out = {k: v for k, v in vision_cfg.items() if k not in ("cpu_exe", "elastic", "elastic_mib", "elastic_idle_s")}
+    out = {k: v for k, v in vision_cfg.items()
+           if k not in ("cpu_exe", "elastic", "elastic_mib", "elastic_idle_s", "elastic_check_s")}
     out["exe"], out["gpu"] = vision_cfg["cpu_exe"], False
     return out

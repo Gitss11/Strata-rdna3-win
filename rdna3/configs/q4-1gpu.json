@@ -123,7 +123,8 @@
   "cpu_exe": "@STRATA@/engine/strata-vision",
   "elastic": true,
   "elastic_mib": 2048,
-  "elastic_idle_s": 120
+  "elastic_idle_s": 120,
+  "elastic_check_s": 60
  },
  "vram_elastic": true,
  "vram_segment_mib": 512

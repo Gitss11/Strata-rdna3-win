@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, Service, Vision
@@ -112,11 +113,48 @@ class Elastic(unittest.TestCase):
 
     def test_the_config_keys(self):
         v = Vision({"exe": "e", "mmproj": "m", "model": "t", "elastic": True, "elastic_mib": 3000,
-                    "elastic_idle_s": 30}, lazy=False)          # elastic: nothing starts with the server
+                    "elastic_idle_s": 30, "elastic_check_s": 15}, lazy=False)   # elastic: nothing starts with the server
         self.assertTrue(v.elastic and v.elastic_mib == 3000 and v.elastic_idle_s == 30 and not v.alive())
+        self.assertEqual(v.elastic_check_s, 15)
         v = Vision({"exe": "e", "mmproj": "m", "model": "t"}, lazy=True)
         self.assertFalse(v.elastic)
-        self.assertEqual((v.elastic_mib, v.elastic_idle_s), (2048, 120.0))
+        self.assertEqual((v.elastic_mib, v.elastic_idle_s, v.elastic_check_s), (2048, 120.0, 60.0))
+
+    def test_the_encoder_share_is_kept_on_top_of_the_startup_free_vram(self):
+        self.engine.info["vram_free_mib"] = 2480             # what the engine's INFO reported with its full cache
+        self.picture()
+        self.assertEqual(self.engine.calls, [2480 + 2048])  # not 0 + 2048: the reserve is the startup's headroom
+        self.svc.last_image_at = 0
+        self.svc._vision_idle_down()
+        self.assertEqual(self.engine.calls, [4528, 2480])
+
+    def test_rebalance_acts_only_when_the_cards_free_vram_moved(self):
+        self.engine.loaded = True
+        self.engine.info["vram_free_mib"] = 2480
+        with mock.patch.object(self.svc, "free_vram_mib", return_value=2000):
+            self.assertEqual(self.svc._rebalance_vram(), "rebalanced")   # first check: puts the cache at the reserve
+            self.assertEqual(self.engine.calls, [2480])
+            self.assertEqual(self.svc._rebalance_vram(), "nothing")      # unchanged: no engine call
+            self.assertEqual(self.engine.calls, [2480])
+        with mock.patch.object(self.svc, "free_vram_mib", return_value=1500):   # another program took 500 MiB
+            self.assertEqual(self.svc._rebalance_vram(), "rebalanced")
+            self.assertEqual(self.engine.calls, [2480, 2480])
+            self.assertEqual(self.svc._rebalance_vram(), "nothing")
+
+    def test_rebalance_leaves_a_running_encoder_alone(self):
+        self.engine.info["vram_free_mib"] = 2480
+        self.picture()
+        with mock.patch.object(self.svc, "free_vram_mib", return_value=2600):
+            self.assertEqual(self.svc._rebalance_vram(), "busy")        # the encoder is in use: no extra shrink
+        self.assertEqual(self.engine.calls, [4528])
+        self.svc.last_image_at = 0
+        self.assertEqual(self.svc._rebalance_vram(), "down")            # idle: stops it and grows the cache back
+        self.assertEqual(self.engine.calls, [4528, 2480])
+
+    def test_rebalance_needs_the_engine_loaded(self):
+        self.engine.loaded = False
+        self.assertEqual(self.svc._rebalance_vram(), "nothing")
+        self.assertEqual(self.engine.calls, [])
 
 
 if __name__ == "__main__":

@@ -111,12 +111,20 @@ With `"elastic": true` in the config's `"vision"` section (and `"vram_elastic": 
 and starts the encoder with the model, as before) the GPU encoder is not started with the server or with a load:
 
 - **A picture's turn** (the same FIFO turn an encode always takes): if the encoder is not running, the engine's
-  `VRAM` command first keeps `"elastic_mib"` (default 2048) free on top of the reserve - the last `POST /v1/vram`, or 0
-  when none was made - and then the encoder starts. If the cache cannot shrink (the resident low-RAM mode, an engine
-  without `--vram-elastic`) it starts anyway, as a non-elastic encoder would, and the log says why.
+  `VRAM` command first keeps `"elastic_mib"` (default 2048) free on top of the reserve - the last `POST /v1/vram`, or
+  the VRAM the engine reported free with its full cache at startup (its `INFO` `vram_free_mib`; the start's
+  `--vram-reserve-mib` when the engine gave none) - and then the encoder starts. Building on the free VRAM at startup
+  (not 0) is what leaves the card above the driver's paging line while the encoder runs: on 2026-12-21 a 7900 XTX at
+  256K with `--vram-reserve-mib 3072` asked for `0 + 2048`, the cache did not shrink, and with the encoder up only
+  158-496 MiB stayed free, so WDDM paged GPU memory and decode fell from ~55 to ~27 tok/s. If the cache cannot shrink
+  (the resident low-RAM mode, an engine without `--vram-elastic`) it starts anyway, as a non-elastic encoder would,
+  and the log says why.
 - **Idle** for `"elastic_idle_s"` (default 120) without a picture: a thread stops the encoder between requests and
-  sends `VRAM` with that reserve again, so the cache grows back to the size it had (0, not the start's reserve: that
-  would leave it a segment or more smaller).
+  sends `VRAM` with the reserve (the cache grows back to the size it had, leaving that reserve free).
+- **Every `"elastic_check_s"`** (default 60) with the encoder down and the model loaded: if the card's free VRAM moved
+  by 256 MiB or more since the last check (another program closed or took memory), the thread sends `VRAM <reserve>`
+  again - the cache grows back into VRAM that came free, or shrinks to restore the reserve when another program took
+  it - so decode recovers without a restart. A request in progress holds the check off until the next one.
 - **`POST /v1/vram` while the encoder runs** keeps the asked reserve on top of the encoder's share; the encoder's stop
   then goes back to the asked reserve.
 - An unload of the model stops the encoder too. The log lines start with `[strata] images:` **(code; the unit tests in
